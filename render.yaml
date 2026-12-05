@@ -1,0 +1,34 @@
+# This repository already has app.py and Dockerfile at its root.
+# No rootDir override is needed. No passwords or local data belong in Git.
+services:
+  - type: web
+    name: hydrogen-workbench
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    region: singapore
+    plan: 2c-4g
+    numInstances: 1
+    healthCheckPath: /api/runtime/health
+    autoDeployTrigger: 'off'
+    disk:
+      name: hydrogen-data
+      mountPath: /app/var
+      sizeGB: 5
+    envVars:
+      - key: PORT
+        value: '10000'
+      - key: HGP_REQUIRE_AUTH
+        value: '1'
+      - key: HGP_WEB_USER
+        value: researcher
+      - key: HGP_WEB_PASSWORD
+        sync: false
+      - key: HGP_LSTM_CACHE
+        value: /app/var/cache/lstm
+      - key: HYDROGEN_GRID_CPP_ENGINE
+        value: /app/cpp_engine/bin/hydrogen_grid_engine
+      - key: OMP_NUM_THREADS
+        value: '1'
+      - key: MKL_NUM_THREADS
+        value: '1'

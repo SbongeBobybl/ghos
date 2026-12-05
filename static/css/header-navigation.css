@@ -1,0 +1,53 @@
+/* Menu-only layer: preserve the page layout, original content and ambient effects. */
+/* Background plot tooltips live directly under body, outside the app stacking
+   context. Suspend only those transient tips while a navigation overlay is shown. */
+body:has(.global-header .header-menu-flyout:not([hidden]), .global-header .utility-menu:not([hidden]))
+  :is(.topology-tooltip, .chart-tooltip-popover) { visibility:hidden!important; }
+.global-header .header-nav-item { position:relative; display:flex; align-items:center; min-height:44px; }
+.global-header .header-nav-disclosure {
+  position:absolute; right:-4px; top:0; width:20px; height:44px; padding:0; border:0;
+  background:transparent; color:var(--text-primary); opacity:0; pointer-events:none; cursor:pointer;
+}
+.global-header .header-nav-disclosure::after {
+  content:""; display:block; width:6px; height:6px; margin:auto; border:solid currentColor;
+  border-width:0 1.5px 1.5px 0; transform:rotate(45deg);
+}
+.global-header .header-nav-disclosure:focus-visible { opacity:1; pointer-events:auto; outline:2px solid var(--accent); outline-offset:1px; border-radius:3px; }
+.global-header .header-nav-item.is-expanded > .nav-item { color:var(--text-primary)!important; }
+.global-header .header-menu-flyout {
+  position:absolute; top:100%; inset-inline:0; overflow:auto; overscroll-behavior:contain;
+  background:var(--bg-elevated); border-bottom:1px solid var(--border); box-shadow:0 12px 24px #0b26330a;
+  transform:none; transform-origin:top; isolation:isolate;
+}
+.header-menu-flyout[hidden], .header-menu-backdrop[hidden] { display:none!important; }
+.header-menu-flyout[data-menu-phase="closing"] { pointer-events:none; }
+.header-menu-content {
+  display:grid; grid-template-columns:200px minmax(0,1fr); gap:40px;
+  width:min(var(--workspace-content-max,1320px),calc(100% - 64px)); min-height:190px; margin:auto; padding:36px 0 42px;
+  box-sizing:border-box; align-content:start;
+}
+.header-menu-heading { margin:3px 0 0; font-size:14px; font-weight:550; line-height:1.6; color:var(--text-secondary); }
+.header-menu-links { display:flex; align-items:flex-start; flex-direction:column; gap:10px; min-width:0; }
+.header-menu-link {
+  display:inline-flex; align-items:center; min-height:36px; padding:3px 0; width:max-content; max-width:100%;
+  font-size:17px; font-weight:550; line-height:1.5; color:var(--text-primary); text-decoration:none;
+}
+.header-menu-main-link { font-size:28px; font-weight:650; letter-spacing:-.025em; }
+.header-menu-link:hover { color:var(--accent); }
+.header-menu-link:focus-visible { outline:2px solid var(--accent); outline-offset:5px; border-radius:2px; }
+.header-menu-link[aria-current="page"] { text-decoration:underline; text-decoration-color:var(--accent); text-decoration-thickness:2px; text-underline-offset:6px; }
+.header-menu-backdrop {
+  position:fixed; z-index:69; inset:68px 0 0; background:color-mix(in srgb,var(--bg-canvas),transparent 40%);
+  backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px); cursor:default;
+}
+.header-menu-backdrop[data-menu-phase="closing"] { pointer-events:none; }
+.global-header .utility-menu { animation:none!important; }
+.global-header .utility-menu[data-menu-phase="closing"] { pointer-events:none; }
+@media (hover:none), (pointer:coarse) {
+  .global-header .header-nav-disclosure { opacity:1; pointer-events:auto; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .global-header .utility-menu-toggle span { transition:none!important; }
+}
+html[data-motion-mode="static"] .global-header .utility-menu-toggle span { transition:none!important; }
+@media print { .header-menu-backdrop, .header-menu-flyout { display:none!important; } }

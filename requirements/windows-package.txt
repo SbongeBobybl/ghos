@@ -1,0 +1,6 @@
+# Windows release tooling and the optional audit solver bundled in GHOS.
+# Install CPU PyTorch separately through the existing forecast setup.
+PyInstaller==6.22.3
+pyinstaller-hooks-contrib==2026.8
+Pyomo==6.10.1
+highspy==1.15.1

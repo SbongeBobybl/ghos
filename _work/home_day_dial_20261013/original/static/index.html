@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="面向配电网新能源消纳的源网氢协同优化调度平台">
+  <meta name="author" content="刘博远">
+  <meta name="development-attribution" content="该平台由刘博远主导开发">
+  <title>源网氢协同优化调度平台</title>
+  <link rel="icon" href="data:,">
+  <link rel="preload" as="image" href="/static/assets/wind-hero.webp" fetchpriority="high">
+  <link rel="preload" as="font" type="font/woff2" href="/static/fonts/hydrogen-ui-latin.woff2" crossorigin>
+  <link rel="preload" as="font" type="font/woff2" href="/static/fonts/hydrogen-ui-sc.woff2" crossorigin>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/layout.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/pages.css">
+  <link rel="stylesheet" href="/static/styles.css">
+  <link rel="stylesheet" href="/static/css/science-motion.css">
+  <link rel="stylesheet" href="/static/css/mission-control.css">
+  <link rel="stylesheet" href="/static/css/workbench.css">
+  <link rel="stylesheet" href="/static/css/interface-repair.css">
+  <link rel="stylesheet" href="/static/css/interface-polish.css">
+  <link rel="stylesheet" href="/static/css/energy-story.css">
+  <link rel="stylesheet" href="/static/css/home-experience.css">
+  <link rel="stylesheet" href="/static/css/rolling-controls.css">
+  <link rel="stylesheet" href="/static/css/stress-layout.css">
+  <link rel="stylesheet" href="/static/css/workspace-layout.css">
+  <link rel="stylesheet" href="/static/css/workspace-detail-layout.css">
+  <link rel="stylesheet" href="/static/css/workspace-lab-layout.css">
+  <link rel="stylesheet" href="/static/css/header-navigation.css">
+</head>
+<body>
+  <a class="skip-link" href="#page-content">跳到主要内容</a>
+  <div class="app-shell">
+    <header class="global-header">
+      <a class="brand-lockup" href="#/overview" aria-label="返回系统总览">
+        <span class="brand-symbol workbench-brand-mark" aria-hidden="true">H<sub>2</sub></span>
+        <div><p class="brand-name">源网氢协同优化</p><p class="brand-edition">能源数据工作台</p></div>
+      </a>
+
+      <nav id="sidebar" class="primary-nav" aria-label="平台功能">
+        <a class="nav-item" href="#/overview" data-route="overview"><span>总览</span></a>
+        <a class="nav-item" href="#/scenarios" data-route="scenarios"><span>场景</span></a>
+        <a class="nav-item" href="#/devices" data-route="devices"><span>设备数据</span></a>
+        <a class="nav-item" href="#/optimizer" data-route="optimizer"><span>日前调度</span></a>
+        <a class="nav-item" href="#/multiscale" data-route="multiscale"><span>预测滚动</span></a>
+        <a class="nav-item" href="#/results" data-route="results"><span>分析</span></a>
+        <a class="nav-item" href="#/comparison" data-route="comparison"><span>实验室</span></a>
+      </nav>
+
+      <div class="header-utilities">
+        <button id="utilityMenuToggle" class="utility-menu-toggle" type="button" aria-label="打开平台菜单" aria-controls="utilityMenu" aria-haspopup="menu" aria-expanded="false">
+          <span></span><span></span><span></span>
+        </button>
+        <div id="utilityMenu" class="utility-menu" role="menu" aria-label="平台菜单" hidden>
+          <div class="utility-mobile-nav" role="presentation">
+            <a class="utility-menu-item" href="#/overview" data-route="overview" role="menuitem">系统总览</a>
+            <a class="utility-menu-item" href="#/scenarios" data-route="scenarios" role="menuitem">数据与场景</a>
+            <a class="utility-menu-item" href="#/devices" data-route="devices" role="menuitem">设备与数据</a>
+            <a class="utility-menu-item" href="#/optimizer" data-route="optimizer" role="menuitem">日前调度</a>
+            <a class="utility-menu-item" href="#/multiscale" data-route="multiscale" role="menuitem">预测滚动</a>
+            <a class="utility-menu-item" href="#/results" data-route="results" role="menuitem">结果分析</a>
+            <a class="utility-menu-item" href="#/comparison" data-route="comparison" role="menuitem">方案实验</a>
+          </div>
+          <a class="utility-menu-item utility-archive-link" href="#/history" data-route="history" role="menuitem"><span>运行档案</span><strong>历史记录</strong></a>
+          <button id="themeToggle" class="utility-menu-item" type="button" role="menuitem" aria-label="切换为深色主题">
+            <span>色彩主题</span><strong data-theme-label>浅色</strong>
+          </button>
+          <button id="motionModeToggle" class="utility-menu-item motion-mode-button" type="button" role="menuitem" aria-pressed="false" title="冻结装饰动效，保留科研图静态呈现">
+            <span>界面动效</span><strong data-motion-label>开启</strong>
+          </button>
+          <div class="utility-menu-status" aria-label="计算服务状态">
+            <span>计算服务</span>
+            <div id="healthBadge" class="status-pill pending" role="status" aria-live="polite"><span class="status-indicator" aria-hidden="true"></span><span>检查中</span></div>
+          </div>
+        </div>
+      </div>
+      <div id="headerMenuFlyout" class="header-menu-flyout" hidden inert aria-hidden="true">
+        <nav class="header-menu-content" aria-label="展开导航"></nav>
+      </div>
+    </header>
+
+    <div id="headerMenuBackdrop" class="header-menu-backdrop" hidden aria-hidden="true"></div>
+    <section class="app-stage">
+      <header class="topbar">
+        <div class="topbar-leading"><div><p id="pageEyebrow" class="eyebrow">PLATFORM OVERVIEW</p><h1 id="pageTitle">系统总览</h1></div></div>
+        <div class="context-status"><span>当前场景</span><strong id="currentScenarioName">正在载入</strong></div>
+      </header>
+      <main id="page-content" class="page-scroll" tabindex="-1"><div id="pageRoot" class="page-root" aria-live="polite"><div class="page-loading"><span class="loader" aria-hidden="true"></span><p>正在连接计算服务…</p></div></div></main>
+    </section>
+  </div>
+
+  <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  <div id="alertRegion" class="sr-only" role="alert" aria-live="assertive"></div>
+  <dialog id="appDialog" class="app-dialog" aria-labelledby="dialogTitle">
+    <form method="dialog" class="dialog-frame"><header class="dialog-head"><div><p class="eyebrow" id="dialogEyebrow">DETAIL</p><h2 id="dialogTitle">详情</h2></div><button class="icon-button" value="cancel" aria-label="关闭对话框" type="submit"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></header><div id="dialogBody" class="dialog-body"></div><footer id="dialogActions" class="dialog-actions"></footer></form>
+  </dialog>
+  <script type="module" src="/static/js/router.js"></script>
+</body>
+</html>

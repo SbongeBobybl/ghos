@@ -1,0 +1,15 @@
+[Unit]
+Description=Hydrogen Grid Platform
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/opt/HydrogenGridPlatform
+Environment=PORT=8000
+ExecStart=/opt/HydrogenGridPlatform/deploy/start_server.sh
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

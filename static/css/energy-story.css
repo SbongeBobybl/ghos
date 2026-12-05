@@ -1,0 +1,61 @@
+/* Product-led editorial flow. Scientific plots keep their existing paper-white styles. */
+:root { --story-electric:#197a70; --story-hydrogen:#746398; --ui-arrive:cubic-bezier(.16,1,.3,1); --ui-short:180ms; }
+html[data-theme="dark"] { --story-electric:#8bd7c6; --story-hydrogen:#c3b5e2; }
+#pageRoot .energy-story { --energy-media-height:clamp(240px,21vw,330px); margin:0; padding:20px 32px 24px; }
+#pageRoot .energy-story-intro { display:flex; justify-content:space-between; align-items:flex-end; gap:24px; margin:0 0 32px; }
+#pageRoot .energy-story-intro p { margin:0 0 8px; font-size:15px; color:var(--text-secondary); }
+#pageRoot .energy-story-intro h3 { font-size:clamp(26px,2.4vw,36px); line-height:1.35; font-weight:650; letter-spacing:-.035em; margin:0; text-wrap:balance; }
+#pageRoot .energy-story-status { font-size:14px; color:var(--text-secondary); margin:0 0 20px; text-align:right; }
+#pageRoot .energy-story-grid { display:grid; grid-template-columns:minmax(0,1fr) 80px minmax(0,1.08fr) 80px minmax(0,1fr); align-items:stretch; }
+#pageRoot .energy-chapter { border:1px solid var(--border); border-radius:20px; overflow:hidden; background:var(--bg-elevated); min-width:0; }
+#pageRoot .energy-product-media { height:var(--energy-media-height); overflow:hidden; background:var(--bg-subtle); }
+#pageRoot .energy-product-media img { width:100%; height:100%; object-fit:cover; display:block; transition:transform 700ms var(--ui-arrive); }
+#pageRoot .energy-source .energy-product-media img { object-position:50% 48%; }
+#pageRoot .energy-conversion .energy-product-media img { object-position:50% 55%; }
+#pageRoot .energy-hydrogen .energy-product-media img { object-position:55% 40%; }
+#pageRoot .energy-chapter-copy { padding:20px 22px 24px; }
+#pageRoot .energy-chapter-copy header { display:flex; gap:12px; align-items:baseline; margin-bottom:16px; }
+#pageRoot .energy-chapter header>span { font-size:13px; color:var(--text-secondary); letter-spacing:.03em; }
+#pageRoot .energy-chapter h4 { font-size:22px; line-height:1.4; font-weight:650; margin:0; }
+#pageRoot .energy-chapter dl { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin:0; }
+#pageRoot .energy-reading dt { font-size:14px; line-height:1.5; color:var(--text-secondary); margin:0 0 6px; }
+#pageRoot .energy-reading dd { margin:0; }
+#pageRoot .energy-reading dd>strong { display:block; font-size:clamp(22px,1.6vw,28px); font-weight:600; letter-spacing:-.025em; line-height:1.25; font-variant-numeric:tabular-nums; color:var(--text-primary); }
+#pageRoot .energy-reading strong>small { display:inline; margin-left:6px; font-size:14px; font-weight:450; letter-spacing:0; color:var(--text-secondary); }
+#pageRoot .energy-reading dd>span { display:block; font-size:13px; color:var(--text-secondary); margin-top:6px; }
+#pageRoot .energy-reading dd>.energy-pending { font-size:23px; font-weight:500; color:var(--text-secondary); letter-spacing:0; }
+#pageRoot .energy-small-reading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; font-size:14px; color:var(--text-secondary); margin:20px 0 0; padding-top:18px; border-top:1px solid var(--border); }
+#pageRoot .energy-small-reading b { font-weight:500; color:var(--text-primary); }
+#pageRoot .energy-network-label { font-size:13px; color:var(--text-secondary); margin:-12px 0 22px; line-height:1.5; }
+#pageRoot .energy-network-label i { font-style:normal; margin:0 4px; }
+#pageRoot .energy-bridge { --bridge-color:var(--story-electric); --bridge-travel:42px; align-self:start; display:grid; justify-items:center; gap:14px; font-size:18px; font-weight:650; line-height:1.4; color:var(--bridge-color); padding:calc(var(--energy-media-height) / 2 - 22px) 10px 0; }
+#pageRoot .energy-bridge.hydrogen { --bridge-color:var(--story-hydrogen); }
+#pageRoot .energy-bridge i { position:relative; display:block; width:100%; height:3px; background:var(--bridge-color); }
+#pageRoot .energy-bridge i:after { content:""; position:absolute; right:0; top:-4px; width:10px; height:10px; border-top:3px solid var(--bridge-color); border-right:3px solid var(--bridge-color); transform:rotate(45deg); }
+#pageRoot .energy-bridge b { display:block; position:absolute; width:9px; height:5px; top:-1px; left:0; border-radius:3px; background:var(--bridge-color); box-shadow:0 0 6px var(--bridge-color); opacity:0; }
+#pageRoot .energy-bridge:is(.active,.schematic) b { animation:energyBridgePass 2.8s ease-in-out infinite; opacity:1; }
+#pageRoot .energy-bridge.hydrogen b { animation-delay:1.1s; }
+#pageRoot .energy-hydrogen-paths { display:flex; flex-wrap:wrap; gap:8px; margin-top:22px; }
+#pageRoot .energy-hydrogen-paths>span { flex:1; min-width:74px; padding:10px; border:1px solid var(--border); border-radius:10px; font-size:13px; color:var(--text-secondary); }
+#pageRoot .energy-hydrogen-paths b { display:block; margin-top:4px; font-size:14px; font-weight:550; color:var(--text-primary); white-space:nowrap; }
+#pageRoot .energy-accounting { border-top:1px solid var(--border); margin-top:28px; padding-top:18px; }
+#pageRoot .energy-accounting summary { display:flex; justify-content:space-between; align-items:center; font-size:15px; list-style:none; cursor:pointer; min-height:36px; }
+#pageRoot .energy-accounting summary::-webkit-details-marker { display:none; }
+#pageRoot .energy-accounting summary>span { font-size:22px; font-weight:300; transition:transform var(--ui-short); }
+#pageRoot .energy-accounting[open] summary>span { transform:rotate(45deg); }
+#pageRoot .energy-accounting dl { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:24px; margin:20px 0; }
+#pageRoot .energy-accounting p,#pageRoot .energy-story figcaption { font-size:13px; line-height:1.75; color:var(--text-secondary); margin:16px 0 0; }
+#pageRoot .energy-accounting:not([open])>:not(summary) { display:none!important; }
+@keyframes energyBridgePass { 0% { transform:translateX(0); opacity:0; } 20% { opacity:1; } 80% { opacity:1; } 100% { transform:translateX(var(--bridge-travel)); opacity:0; } }
+/* Unified, interruptible feedback. No chart lifting or scroll hijacking. */
+.global-header .nav-item,.button,.text-link { transition:color var(--ui-short),background-color var(--ui-short),border-color var(--ui-short),box-shadow var(--ui-short); }
+#pageRoot .button:not(:disabled):active { filter:brightness(.95); }
+#pageRoot .energy-chapter:hover .energy-product-media img { transform:scale(1.025); }
+.motion-pending { opacity:1; transform:none; }
+.is-visible:not(.research-reveal) { transition:opacity 580ms var(--ui-arrive) var(--reveal-delay,0ms),transform 580ms var(--ui-arrive) var(--reveal-delay,0ms); }
+html[data-motion-effective="motion"] .motion-pending { opacity:0; transform:translateY(14px); }
+html[data-motion-mode="static"] #pageRoot .energy-story *,html[data-motion-effective="static"] #pageRoot .energy-story *,#pageRoot [data-motion-active="false"] .energy-bridge b { animation:none!important; transition:none!important; }
+html[data-motion-mode="static"] #pageRoot .energy-chapter img,html[data-motion-effective="static"] #pageRoot .energy-chapter img { transform:none!important; }
+@media (prefers-reduced-motion:reduce) { #pageRoot .energy-story * { animation:none!important; transition:none!important; } #pageRoot .energy-chapter img { transform:none!important; } .motion-pending { opacity:1!important; transform:none!important; } }
+@media (max-width:1100px) { #pageRoot .energy-chapter-copy { padding:18px; } #pageRoot .energy-story { padding:24px; } #pageRoot .energy-story-grid { grid-template-columns:minmax(0,1fr) 64px minmax(0,1fr) 64px minmax(0,1fr); } #pageRoot .energy-bridge { --bridge-travel:26px; } #pageRoot .energy-chapter dl { grid-template-columns:1fr; gap:12px; } }
+@media (max-width:760px) { #pageRoot .energy-story-grid { grid-template-columns:1fr; gap:16px; } #pageRoot .energy-bridge { display:none; } #pageRoot .energy-story-intro { display:block; } #pageRoot .energy-story-status { display:block; margin-top:12px; } #pageRoot .energy-accounting dl { grid-template-columns:1fr 1fr; } }

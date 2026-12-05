@@ -1,0 +1,294 @@
+/* Detail workspaces, 2026-10-13. Screen layout only; report printing stays independent. */
+@media screen {
+  #pageRoot[data-route-page="devices"] :is(.dc-minimal-page, .dc-live-panel, .dc-connect-panel, .dc-developer-tools, .dc-trace-details, #dcRecentRows, .dc-log-table),
+  #pageRoot[data-route-page="history"] :is(.split-main, .certificate-grid, .experiment-strip, .table-wrap),
+  #pageRoot[data-route-page="results"] :is(.analysis-grid, .result-summary-grid, .summary-donut-body, .summary-donut-wrap),
+  #pageRoot[data-route-page="topology"] :is(.card, #fullTopology) {
+    min-width:0;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-status-grid strong {
+    max-width:100%;
+    white-space:normal;
+    overflow-wrap:anywhere;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-status-grid small,
+  #pageRoot[data-route-page="devices"] .dc-log-row > span small {
+    overflow:visible;
+    white-space:normal;
+    text-overflow:clip;
+    overflow-wrap:anywhere;
+    font-size:13px!important;
+    line-height:1.65;
+  }
+
+  #pageRoot[data-route-page="devices"] :is(.dc-live-panel, .dc-connect-panel) > header {
+    flex-wrap:wrap;
+    align-items:center;
+    gap:12px;
+    padding:24px!important;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-panel > header small {
+    max-width:100%;
+    font-size:13px!important;
+    line-height:1.65;
+    overflow-wrap:anywhere;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-primary-actions {
+    flex-wrap:wrap;
+    gap:10px;
+    padding:0 24px 24px;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-developer-body {
+    gap:16px;
+    padding:16px;
+  }
+
+  #pageRoot[data-route-page="devices"] :is(.dc-connect-core, .dc-advanced-grid) > label,
+  #pageRoot[data-route-page="devices"] .dc-device-row > * {
+    min-width:0;
+  }
+
+  #pageRoot[data-route-page="devices"] :is(.dc-developer-tools, .dc-trace-details, .dc-tool-section) > summary strong {
+    font-size:15px;
+    line-height:1.5;
+  }
+
+  #pageRoot[data-route-page="devices"] :is(.dc-developer-tools, .dc-trace-details, .dc-tool-section) > summary small,
+  #pageRoot[data-route-page="devices"] .dc-device-name small,
+  #pageRoot[data-route-page="devices"] .dc-device-unit strong,
+  #pageRoot[data-route-page="devices"] .dc-ingress-grid :is(code, small, li),
+  #pageRoot[data-route-page="devices"] .dc-warning {
+    font-size:13px!important;
+    line-height:1.65;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-ingress-grid strong {
+    font-family:var(--font-sans);
+    font-size:15px;
+    line-height:1.5;
+    overflow-wrap:anywhere;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-log-table {
+    max-width:100%;
+    overflow:auto;
+  }
+
+  #pageRoot[data-route-page="devices"] :is(.dc-log-head, .dc-log-row) {
+    align-items:start;
+    font-size:14px!important;
+    line-height:1.6;
+    padding:14px 24px!important;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-log-row b {
+    font-size:14px;
+    font-variant-numeric:tabular-nums;
+  }
+
+  #pageRoot[data-route-page="history"] .form-footer {
+    flex-wrap:wrap;
+    gap:10px;
+  }
+
+  #pageRoot[data-route-page="history"] .certificate-item span {
+    font-size:13px;
+    line-height:1.6;
+  }
+
+  #pageRoot[data-route-page="history"] .certificate-item strong {
+    font-size:14px;
+    line-height:1.65;
+    overflow-wrap:anywhere;
+    font-variant-numeric:tabular-nums;
+  }
+
+  #pageRoot[data-route-page="history"] .experiment-strip article {
+    min-width:0;
+    gap:8px;
+    padding:20px;
+  }
+
+  #pageRoot[data-route-page="history"] .experiment-strip :is(span, small, code) {
+    font-size:13px;
+    line-height:1.6;
+    overflow-wrap:anywhere;
+  }
+
+  #pageRoot[data-route-page="devices"] caption,
+  #pageRoot[data-route-page="history"] caption,
+  #pageRoot[data-route-page="results"] caption,
+  #pageRoot[data-route-page="topology"] caption {
+    font-size:13px!important;
+    line-height:1.65;
+  }
+
+  #pageRoot[data-route-page="results"] .result-verdict {
+    flex-wrap:wrap;
+    align-items:center;
+    gap:12px 24px;
+    padding-block:16px;
+  }
+
+  #pageRoot[data-route-page="results"] .result-verdict p {
+    max-width:100%;
+    font-size:13px!important;
+    line-height:1.6;
+    overflow-wrap:anywhere;
+  }
+
+  #pageRoot[data-route-page="results"] .summary-metric-strip > div > span,
+  #pageRoot[data-route-page="results"] .summary-metric-strip > div > small {
+    font-size:13px!important;
+    line-height:1.6;
+  }
+
+  #pageRoot[data-route-page="results"] .chart-frame:not(.tall):not(.tall-summary),
+  #pageRoot[data-route-page="results"] .chart-frame:not(.tall):not(.tall-summary) > canvas {
+    height:310px!important;
+    min-height:310px!important;
+  }
+
+  #pageRoot[data-route-page="results"] :is(.summary-donut-body, .summary-donut-wrap) > * {
+    min-width:0;
+    max-width:100%;
+  }
+
+  #pageRoot[data-route-page="results"] :is(.summary-donut-body, .summary-donut-wrap) .mini-legend.vertical span {
+    flex-wrap:wrap;
+    align-items:baseline;
+    gap:6px;
+    font-size:14px!important;
+    line-height:1.6;
+  }
+
+  #pageRoot[data-route-page="results"] :is(.summary-donut-body, .summary-donut-wrap) .mini-legend.vertical b {
+    font-size:14px;
+    overflow-wrap:anywhere;
+    font-variant-numeric:tabular-nums;
+  }
+}
+
+/* Existing narrow layouts keep their original grid and SVG scrolling rules. */
+@media screen and (min-width:1001px) {
+  #pageRoot[data-route-page="devices"] .dc-minimal-page {
+    grid-template-columns:minmax(0,1.15fr) minmax(360px,.85fr);
+    gap:24px!important;
+    align-items:start;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-minimal-page > :is(.dc-hero, .dc-status-grid, .dc-developer-tools, .dc-trace-details) {
+    grid-column:1 / -1;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-panel {
+    grid-column:1;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-connect-panel {
+    grid-column:2;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-connect-core {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:16px!important;
+    padding:24px!important;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-connect-core > label:first-child {
+    grid-column:1 / -1;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-values {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-values > div {
+    padding:24px!important;
+    border-bottom:1px solid var(--border);
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-values > div:nth-child(2n) {
+    border-right:0;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-values > div:nth-last-child(-n+2) {
+    border-bottom:0;
+  }
+
+  #pageRoot[data-route-page="devices"] .dc-live-values strong {
+    white-space:normal;
+    overflow-wrap:anywhere;
+  }
+
+  #pageRoot[data-route-page="history"] > .grid.split-main {
+    grid-template-columns:minmax(0,1.1fr) minmax(420px,1fr);
+    align-items:start;
+    gap:24px;
+  }
+
+  #pageRoot[data-route-page="history"] .certificate-grid {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+    gap:12px;
+  }
+
+  #pageRoot[data-route-page="history"] > .grid.split-main > .card:first-child > .card-body > .table-wrap {
+    max-height:clamp(360px,calc(100vh - 320px),680px);
+    overflow:auto;
+  }
+
+  #pageRoot[data-route-page="history"] > .grid.split-main > .card:first-child thead th {
+    position:sticky;
+    top:0;
+    z-index:1;
+  }
+
+  #pageRoot[data-route-page="results"] :is(.summary-donut-body, .summary-donut-wrap) {
+    grid-template-columns:minmax(220px,.9fr) minmax(0,1.1fr);
+    gap:20px;
+  }
+
+  #pageRoot[data-route-page="results"] .card:has(> .summary-donut-body),
+  #pageRoot[data-route-page="results"] .card:has(> .summary-donut-wrap) {
+    container-name:workspace-donut;
+    container-type:inline-size;
+  }
+
+  #pageRoot[data-route-page="results"] .summary-metric-strip {
+    gap:24px!important;
+  }
+
+  #pageRoot[data-route-page="topology"] #fullTopology {
+    min-height:0!important;
+    height:auto!important;
+  }
+
+  #pageRoot[data-route-page="topology"] #fullTopology > .topology-svg {
+    display:block;
+    width:100%;
+    height:auto!important;
+    min-height:0!important;
+    aspect-ratio:1120 / 560;
+  }
+
+  #pageRoot[data-route-page="topology"] .timeline-control {
+    gap:16px;
+    padding:20px 24px;
+  }
+
+  @container workspace-donut (max-width:460px) {
+    #pageRoot[data-route-page="results"] :is(.summary-donut-body, .summary-donut-wrap) {
+      grid-template-columns:minmax(0,1fr);
+    }
+
+    #pageRoot[data-route-page="results"] :is(.summary-donut-body, .summary-donut-wrap) > canvas {
+      width:min(100%,260px);
+      margin-inline:auto;
+    }
+  }
+}

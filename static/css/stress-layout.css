@@ -1,0 +1,165 @@
+/* Stress results: shared by all five disturbance types. */
+#pageRoot[data-route-page="stress"] {
+  --stress-base:#447da7;
+  --stress-unadjusted:#c99445;
+  --stress-optimized:#2c927f;
+}
+#pageRoot[data-route-page="stress"] .stress-lab-layout {
+  display:grid; grid-template-columns:300px minmax(0,1fr)!important;
+  align-items:start; gap:28px!important;
+}
+#pageRoot[data-route-page="stress"] .stress-control {
+  position:static!important; min-width:0;
+  border-top:1px solid var(--border)!important;
+}
+#pageRoot[data-route-page="stress"] .stress-control .card-head h2 {
+  font-size:22px!important; line-height:1.4; margin:0!important;
+}
+#pageRoot[data-route-page="stress"] .stress-control .card-head p {
+  font-size:15px!important; line-height:1.6; margin:8px 0 0;
+  color:var(--text-secondary)!important;
+}
+#pageRoot[data-route-page="stress"] .stress-control label {
+  font-size:15px!important; font-weight:550; line-height:1.5;
+}
+#pageRoot[data-route-page="stress"] .stress-control :is(input,select,button) {
+  font-size:16px!important; min-height:48px!important;
+}
+#pageRoot[data-route-page="stress"] .stress-control .form-footer {
+  margin-top:24px; padding-top:20px;
+}
+#pageRoot[data-route-page="stress"] .stress-output-rich,
+#pageRoot[data-route-page="stress"] .stress-result-view {
+  min-width:0; width:100%; margin:0;
+}
+#pageRoot[data-route-page="stress"] .stress-result-view {
+  padding:8px 0 0; border:0; border-radius:0;
+  box-shadow:none; background:transparent; color:var(--text-primary);
+}
+#pageRoot[data-route-page="stress"] .stress-result-header {
+  display:block; padding:0 0 22px; margin:0;
+}
+#pageRoot[data-route-page="stress"] .stress-result-header h2 {
+  margin:0!important; padding:0; font-size:30px!important;
+  font-weight:650!important; line-height:1.35!important;
+  letter-spacing:0!important; color:var(--text-primary)!important;
+}
+#pageRoot[data-route-page="stress"] .stress-check-warning {
+  margin:12px 0 0; font-size:16px; color:var(--text-primary);
+}
+#pageRoot[data-route-page="stress"] .stress-comparison-legend {
+  display:flex; flex-wrap:wrap; align-items:center; gap:12px 24px;
+  list-style:none; padding:0; margin:0 0 24px;
+  font-size:16px; line-height:1.5; color:var(--text-primary);
+}
+#pageRoot[data-route-page="stress"] .stress-comparison-legend li {
+  display:flex; gap:8px; align-items:center;
+}
+#pageRoot[data-route-page="stress"] .stress-comparison-legend i {
+  display:block; width:12px; height:12px; border-radius:2px;
+}
+#pageRoot[data-route-page="stress"] .stress-fill-base {
+  fill:var(--stress-base); background:var(--stress-base);
+}
+#pageRoot[data-route-page="stress"] .stress-fill-unadjusted {
+  fill:var(--stress-unadjusted); background:var(--stress-unadjusted);
+}
+#pageRoot[data-route-page="stress"] .stress-fill-optimized {
+  fill:var(--stress-optimized); background:var(--stress-optimized);
+}
+#pageRoot[data-route-page="stress"] .stress-comparison-grid {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px;
+}
+#pageRoot[data-route-page="stress"] .stress-metric-figure {
+  min-width:0; margin:0; padding:20px 14px 12px;
+  border:0; border-bottom:1px solid var(--border); border-radius:0;
+  background:var(--bg-elevated); box-shadow:none;
+}
+#pageRoot[data-route-page="stress"] .stress-metric-figure figcaption {
+  display:flex; justify-content:space-between; align-items:baseline;
+  gap:12px; padding:0 6px 8px;
+}
+#pageRoot[data-route-page="stress"] .stress-metric-figure h3 {
+  margin:0!important; font-size:19px!important; line-height:1.45;
+  font-weight:600!important; color:var(--text-primary)!important;
+}
+#pageRoot[data-route-page="stress"] .stress-metric-figure h3 small {
+  display:inline-block; margin-left:10px; font-size:13px; font-weight:450;
+  color:var(--text-secondary);
+}
+#pageRoot[data-route-page="stress"] :is(.stress-metric-figure figcaption>span,.stress-plot-unit) {
+  font-size:15px!important; color:var(--text-secondary); white-space:nowrap;
+}
+#pageRoot[data-route-page="stress"] .stress-metric-figure svg {
+  display:block; width:100%; max-width:520px; height:auto; margin:0 auto;
+  overflow:visible; font-family:var(--font-sans); font-variant-numeric:tabular-nums;
+}
+#pageRoot[data-route-page="stress"] .stress-plot-grid {
+  stroke:var(--border); stroke-width:.8;
+}
+#pageRoot[data-route-page="stress"] .stress-zero-axis {
+  stroke:var(--text-secondary); stroke-width:1;
+}
+#pageRoot[data-route-page="stress"] .stress-axis-number {
+  fill:var(--text-secondary); font-size:12px;
+}
+#pageRoot[data-route-page="stress"] .stress-bar-value {
+  fill:var(--text-primary); font-size:16px; font-weight:600;
+}
+#pageRoot[data-route-page="stress"] .stress-stage-axis {
+  fill:var(--text-primary); font-size:14px;
+}
+#pageRoot[data-route-page="stress"] .stress-metric-empty {
+  display:grid; place-items:center; min-height:236px;
+  font-size:16px; color:var(--text-secondary);
+}
+#pageRoot[data-route-page="stress"] .stress-data-details {
+  margin:24px 0 32px; color:var(--text-primary);
+  border:0!important; background:transparent!important;
+}
+#pageRoot[data-route-page="stress"] .stress-data-details summary {
+  width:fit-content; gap:10px; padding:10px 0; font-size:16px!important; cursor:pointer;
+}
+#pageRoot[data-route-page="stress"] .stress-data-details summary::after { content:"⌄"; }
+#pageRoot[data-route-page="stress"] .stress-data-details[open] summary::after { transform:rotate(180deg); }
+#pageRoot[data-route-page="stress"] .stress-data-scroll {
+  overflow-x:auto; margin-top:12px; max-width:100%;
+}
+#pageRoot[data-route-page="stress"] .stress-data-scroll table {
+  width:100%; border-collapse:collapse; font-size:15px;
+  font-variant-numeric:tabular-nums; background:var(--bg-elevated);
+}
+#pageRoot[data-route-page="stress"] .stress-data-scroll :is(th,td) {
+  padding:12px 16px; border-bottom:1px solid var(--border);
+  text-align:right; white-space:nowrap; font-weight:450; font-size:15px!important;
+}
+#pageRoot[data-route-page="stress"] .stress-data-scroll th:first-child { text-align:left; }
+#pageRoot[data-route-page="stress"] .stress-data-scroll thead th { font-weight:600; }
+#pageRoot[data-route-page="stress"] .stress-data-scroll caption {
+  position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
+}
+#pageRoot[data-route-page="stress"] :is(.stress-data-details summary,.stress-data-scroll):focus-visible {
+  outline:2px solid var(--stress-optimized); outline-offset:4px;
+}
+#pageRoot[data-route-page="stress"] .stress-viz-grid-rich {
+  gap:24px!important; margin:0;
+}
+#pageRoot[data-route-page="stress"] .stress-result-view .studio-panel-head {
+  display:flex; justify-content:space-between; align-items:baseline; padding:18px 20px!important;
+}
+#pageRoot[data-route-page="stress"] .stress-result-view .studio-panel-head h3 {
+  font-size:19px!important; line-height:1.45; margin:0!important;
+}
+#pageRoot[data-route-page="stress"] .stress-result-view .studio-panel {
+  box-shadow:none!important; transform:none!important; animation:none!important;
+}
+#pageRoot[data-route-page="stress"] .stress-result-view .chart-legend {
+  font-size:14px!important; padding:12px 20px;
+}
+/* Retain existing narrow-layout behavior; verification is desktop only. */
+@media(max-width:1100px) {
+  #pageRoot[data-route-page="stress"] .stress-lab-layout { grid-template-columns:1fr!important; }
+}
+@media(max-width:720px) {
+  #pageRoot[data-route-page="stress"] .stress-comparison-grid { grid-template-columns:1fr; }
+}

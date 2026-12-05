@@ -1,0 +1,37 @@
+# Local environments and reproducible caches
+/dist/
+/build/
+/packaging/generated/
+.venv*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime data and generated native builds stay local
+/var/
+/torchinductor_*/
+/cpp_engine/bin/
+/cpp_engine/.toolchain-cache/
+/cpp_engine/build*/
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.zip
+*.sqlite3*
+*.log
+
+# Secrets, editor backups and operating-system metadata
+.env
+.env.*
+!.env.example
+*.bak
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
