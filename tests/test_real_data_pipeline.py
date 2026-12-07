@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import ssl
 import sqlite3
@@ -281,6 +282,24 @@ class MeasurementIngressTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_dense_day_keeps_the_later_quarter_observations(self):
+        data_hub.init_data_hub(self.db)
+        first = datetime(2026, 8, 22, 16, 0, tzinfo=timezone.utc)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany(
+                "INSERT INTO measurements(timestamp,load_kw,source,quality,created_at) VALUES (?,?,?,?,?)",
+                [((first + timedelta(seconds=i)).isoformat(), 25.0, "field:meter", "measured_valid", FIXED_NOW.isoformat())
+                 for i in range(10_000)] + [(FIXED_NOW.isoformat(), 95.0, "field:meter", "measured_valid", FIXED_NOW.isoformat())],
+            )
+            db.commit()
+        forecast = {channel: {"forecast": [10.0] * 24} for channel in ("wind", "pv", "load")}
+        with patch("backend.data_hub._utc_now", return_value=FIXED_NOW):
+            actual, provenance = actual_series_for_day(
+                forecast, local_day=date(2026, 8, 23), path=self.db, source_mode="device",
+            )
+        self.assertTrue(provenance["slot_observed"]["load_kw"][32])
+        self.assertEqual(actual["load_kw"][32], 95.0)
+
     @patch("backend.data_hub._utc_now", return_value=FIXED_NOW)
     def test_http_source_and_quality_are_server_assessed(self, _clock) -> None:
         stored = ingest_http_measurement({
@@ -457,6 +476,63 @@ class DataApiFailureContractTests(unittest.TestCase):
         )
         self.assertEqual(history.status_code, 422)
         self.assertEqual(history.get_json()["error"]["code"], "E_HISTORY_SYNC")
+
+
+class TargetWeatherTests(unittest.TestCase):
+    def test_tls_eof_retries_the_same_url_with_certificate_verification(self):
+        error = urllib.error.URLError(ssl.SSLEOFError(8, "unexpected EOF"))
+        with patch("backend.data_hub.urllib.request.urlopen",
+                   side_effect=[error, io.BytesIO(b'{"current": {}}')]) as request:
+            result = data_hub._json_get(data_hub.OPEN_METEO_FORECAST, {"latitude": 30})
+        self.assertEqual(result, {"current": {}})
+        first, retry = request.call_args_list
+        self.assertEqual(first.args[0].full_url, retry.args[0].full_url)
+        context = retry.kwargs["context"]
+        self.assertEqual(context.maximum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
+    def test_target_pv_uses_radiation_at_the_end_of_the_dispatch_hour(self):
+        cfg = data_hub.DEFAULT_CONFIG
+        tz = data_hub.resolve_timezone(cfg["timezone"])
+        start = int(datetime(2026, 8, 23, tzinfo=tz).timestamp())
+        hourly = {
+            "time": [start + n * 3600 for n in range(25)],
+            "temperature_2m": [25] * 25, "wind_speed_80m": [4] * 25,
+            "wind_speed_120m": [8] * 25, "shortwave_radiation": [0] * 25,
+        }
+        hourly["shortwave_radiation"][13] = 500
+        units = {
+            "temperature_2m": "°C", "wind_speed_80m": "m/s", "wind_speed_120m": "m/s",
+            "shortwave_radiation": "W/m²",
+        }
+        with patch("backend.data_hub._json_get", return_value={"hourly": hourly, "hourly_units": units}):
+            power, source = data_hub.fetch_online_day_ahead_weather(
+                scenario(), latitude=31.2, longitude=121.5, day=date(2026, 8, 23), cfg=cfg,
+            )
+        self.assertEqual(source["source_type"], "model_forecast")
+        self.assertAlmostEqual(power["pv"][12], 800 * .5 * (1 - .004 * 15))
+        self.assertEqual(power["pv"][13], 0)
+        self.assertEqual(power["wind"][0], data_hub.wind_power_from_speed(6.0, 1200, cfg))
+
+    def test_current_weather_rejects_future_timestamp_and_accepts_zero_ghi(self):
+        stamp = int(FIXED_NOW.timestamp())
+        payload = {
+            "current": {"time": stamp, "interval": 900, "temperature_2m": 20,
+                        "wind_speed_80m": 4, "wind_speed_120m": 8, "shortwave_radiation_instant": 0},
+            "current_units": {"temperature_2m": "°C", "wind_speed_80m": "m/s",
+                              "wind_speed_120m": "m/s", "shortwave_radiation_instant": "W/m²"},
+        }
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "backend.data_hub._utc_now", return_value=FIXED_NOW,
+        ), patch("backend.data_hub._json_get", return_value=payload):
+            path = Path(directory) / "weather.sqlite3"
+            result = data_hub.fetch_online_current(scenario(), latitude=31.2, longitude=121.5, path=path)
+            self.assertEqual(result["pv_kw"], 0.0)
+            self.assertEqual(result["source_type"], "model_forecast")
+            payload["current"]["time"] += 900
+            with self.assertRaisesRegex(DataHubError, "future"):
+                data_hub.fetch_online_current(scenario(), latitude=31.2, longitude=121.5, path=path)
 
 
 if __name__ == "__main__":

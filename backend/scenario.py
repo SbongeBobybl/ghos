@@ -224,6 +224,7 @@ def default_scenario() -> dict[str, Any]:
             "study_assumptions": [
                 "24-hour load multipliers",
                 "wind/PV profiles and placement",
+                "added IEEE 33-bus study sites WT-09/12/15 and PV-10/11/16 use the existing 546 kW wind and 585 kW PV reference configurations",
                 (
                     "device-placement calibration: PEM-24 is connected at Bus 24 and the "
                     "aggregate hydrogen storage/compressor is connected at Bus 29; this "
@@ -256,6 +257,12 @@ def default_scenario() -> dict[str, Any]:
             renewable_site("PV-06", "pv", 6, 0.25),
             renewable_site("PV-25", "pv", 25, 0.45),
             renewable_site("PV-31", "pv", 31, 0.30),
+            renewable_site("WT-09", "wind", 9, 0.30),
+            renewable_site("WT-12", "wind", 12, 0.30),
+            renewable_site("WT-15", "wind", 15, 0.30),
+            renewable_site("PV-10", "pv", 10, 0.25),
+            renewable_site("PV-11", "pv", 11, 0.25),
+            renewable_site("PV-16", "pv", 16, 0.25),
         ],
         "electrolyzers": [
             electrolyzer_train(

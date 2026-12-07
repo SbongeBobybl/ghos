@@ -58,7 +58,7 @@ class CapacityHistoryTests(unittest.TestCase):
 
     def test_power_above_declared_source_nameplate_is_rejected(self):
         history = power_history(self.case)
-        history["wind_kw"][0][0] = 2000
+        history["wind_kw"][0][0] = history["_meta"]["renewable_capacity_basis"]["wind_kw"] + 1
         with self.assertRaisesRegex(ForecastCapacityError, "exceeds"):
             prepare_power_history(self.case, history)
 
@@ -66,10 +66,12 @@ class CapacityHistoryTests(unittest.TestCase):
         sample = json.loads((ROOT / "static/data/simulation_history_sample.json").read_text(encoding="utf-8"))
         prepared = prepare_power_history(self.expanded, sample)
         basis = prepared["_meta"]["renewable_capacity_basis"]
-        self.assertEqual(basis["wind_kw"], 3640)
-        self.assertEqual(basis["pv_kw"], 4680)
+        self.assertEqual(basis, capacity_basis(self.expanded, "simulation_capacity_factor"))
         for key in ("wind_kw", "pv_kw"):
-            self.assertEqual(prepared[key], [[2 * v for v in row] for row in sample[key]])
+            original_capacity = sample["_meta"]["renewable_capacity_basis"][key]
+            for prepared_row, sample_row in zip(prepared[key], sample[key]):
+                for actual, original in zip(prepared_row, sample_row):
+                    self.assertAlmostEqual(actual, original / original_capacity * basis[key])
             self.assertLessEqual(max(v for row in prepared[key] for v in row), basis[key])
         self.assertEqual(prepared["load_kw"], sample["load_kw"])
         self.assertEqual(prepared["_meta"]["source_type"], "simulation")
@@ -110,8 +112,9 @@ class CapacityHistoryTests(unittest.TestCase):
             "irradiance_wm2": [[500.0] * 24 for _ in range(60)],
             "temperature_c": [[25.0] * 24 for _ in range(60)]}
         result = prepare_power_history(self.expanded, history)
-        self.assertEqual(result["wind_kw"][0][0], 3640)
-        self.assertAlmostEqual(result["pv_kw"][0][0], 4680 * .5 * (1 - .004 * 15))
+        basis = capacity_basis(self.expanded, "weather_derived")
+        self.assertEqual(result["wind_kw"][0][0], basis["wind_kw"])
+        self.assertAlmostEqual(result["pv_kw"][0][0], basis["pv_kw"] * .5 * (1 - .004 * 15))
         self.assertEqual(history["wind_kw"][0][0], 100)
 
     def test_missing_weather_or_curve_cannot_trigger_guessed_scaling(self):

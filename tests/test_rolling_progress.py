@@ -71,6 +71,7 @@ class RollingProgressRouteTests(unittest.TestCase):
         def run(case,options,history,forecast,schedule,**kwargs):
             total=options["rolling_steps"];total_box.append(total)
             self.assertEqual(options["parallel_threads"],4)
+            self.assertEqual(kwargs["intraday_forecast_issues"][-1]["start_index"],total-1)
             kwargs["progress_callback"]({"stage":"native_process_start"})
             kwargs["progress_callback"]({"stage":"native_rolling_window","rolling_index":total-1,
                 "rolling_total":total,"completed_units":total,"total_units":total})
@@ -80,7 +81,9 @@ class RollingProgressRouteTests(unittest.TestCase):
         actual={key:[0.0]*96 for key in ("wind_kw","pv_kw","load_kw")}
         with patch("app.fetch_online_current",return_value=online), patch(
             "app.actual_series_for_day",return_value=(actual,{"measurement_slots":1})
-        ), patch("app.native_engine.multiscale",side_effect=run):
+        ), patch("app.fetch_online_intraday_weather", return_value=(
+            {"wind_kw": {k: float(k) for k in range(112)}, "pv_kw": {k: 0.0 for k in range(112)}}, {"provider": "fixture"}
+        )), patch("app.native_engine.multiscale",side_effect=run):
             response=self.client.post("/api/multiscale/live-step",json={**self.payload,"source":"online",
                 "latitude":40.0,"longitude":116.0})
         self.assertEqual(response.status_code,200,response.get_json())
@@ -88,3 +91,38 @@ class RollingProgressRouteTests(unittest.TestCase):
         self.assertEqual(progress["state"],"completed")
         self.assertEqual(progress["completed_units"],total_box[0])
         self.assertEqual(progress["total_units"],total_box[0])
+
+    def test_live_issues_use_only_past_samples_and_are_reused_until_next_block(self):
+        actual = {"wind_kw": [100.0] * 96, "pv_kw": [0.0] * 96, "load_kw": [900.0] * 96}
+        observed = {channel: [True] * 96 for channel in actual}
+        captured = []
+        class TestClock(datetime):
+            current = datetime(2026, 12, 7, 10, 15, tzinfo=timezone.utc)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current.astimezone(tz)
+
+        def run(*args, **kwargs):
+            captured.append(deepcopy(kwargs["intraday_forecast_issues"]))
+            return {"status": "OK"}
+
+        weather = {"wind_kw": {k: 60.0 + k for k in range(112)}, "pv_kw": {k: 0.0 for k in range(112)}}
+        request = {**self.payload, "source": "online", "latitude": 40.0, "longitude": 116.0}
+        with patch("app.datetime", TestClock), patch("app.fetch_online_current"), patch(
+            "app.actual_series_for_day", return_value=(actual, {"slot_observed": observed})
+        ), patch("app.fetch_online_intraday_weather", return_value=(weather, {})) as fetch, patch(
+            "app.native_engine.multiscale", side_effect=run
+        ):
+            for suffix, time in enumerate(((10, 15), (10, 30), (12, 0))):
+                TestClock.current = datetime(2026, 12, 7, *time, tzinfo=timezone.utc)
+                response = self.client.post("/api/multiscale/live-step", json={**request, "progress_id": f"issue_reuse_0{suffix}"})
+                self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(captured[0], captured[1])
+        first, second = captured[2]
+        self.assertEqual((first["start_index"], second["start_index"]), (73, 80))
+        self.assertEqual(first["observed_through"]["wind_kw"], 72)
+        self.assertEqual(second["observed_through"]["load_kw"], 79)
+        self.assertEqual(len(first["wind_kw"]), 16)
+        self.assertNotEqual(first["wind_kw"][0], first["wind_kw"][-1])

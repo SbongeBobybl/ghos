@@ -219,6 +219,20 @@ def init_data_hub(path: str | Path = DEFAULT_DB) -> None:
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_weather_cache_attempt ON weather_history_cache(last_attempt_at)"
         )
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS intraday_forecast_issues (
+                scope TEXT NOT NULL,
+                block_index INTEGER NOT NULL,
+                issue_json TEXT NOT NULL,
+                PRIMARY KEY (scope, block_index)
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS intraday_live_state (
+                scope TEXT PRIMARY KEY,
+                snapshot_json TEXT NOT NULL
+            )
+        """)
         existing = {row["key"] for row in con.execute("SELECT key FROM config")}
         now = datetime.now(timezone.utc).isoformat()
         for key, value in DEFAULT_CONFIG.items():
@@ -322,9 +336,11 @@ def _network_diagnostics(url: str) -> dict[str, Any]:
     }
 
 
-def _ssl_context() -> ssl.SSLContext:
+def _ssl_context(*, tls12_only: bool = False) -> ssl.SSLContext:
     """Combine platform trust roots with certifi, when available."""
     context = ssl.create_default_context()
+    if tls12_only:
+        context.maximum_version = ssl.TLSVersion.TLSv1_2
     try:
         import certifi  # type: ignore[import-not-found]
 
@@ -388,7 +404,16 @@ def _json_get(url: str, params: dict[str, Any], timeout: float = 18.0) -> dict[s
     target = f"{url}?{urllib.parse.urlencode(clean, doseq=True)}"
     req = urllib.request.Request(target, headers={"User-Agent": "HydrogenGridPlatform/25.6"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context()) as response:
+        try:
+            response = urllib.request.urlopen(req, timeout=timeout, context=_ssl_context())
+        except (urllib.error.URLError, ssl.SSLError) as exc:
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            # Some HTTPS proxies end a TLS 1.3 handshake before sending a
+            # certificate. Retry once on the same route with verified TLS 1.2.
+            if not isinstance(reason, ssl.SSLEOFError):
+                raise
+            response = urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(tls12_only=True))
+        with response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         try:
@@ -510,7 +535,7 @@ def pv_power_from_weather(irradiance_wm2: float | None, temperature_c: float | N
     # weather-derived rather than a field DC-side measurement.
     cell = air + 0.03 * g
     gamma = float(cfg.get("pv_temp_coeff_per_c", -0.004))
-    factor = max(0.0, min(1.10, (g / 1000.0) * (1.0 + gamma * (cell - 25.0))))
+    factor = max(0.0, min(1.0, (g / 1000.0) * (1.0 + gamma * (cell - 25.0))))
     return cap * factor
 
 
@@ -831,68 +856,58 @@ def _row_to_measurement(row: sqlite3.Row) -> dict[str, Any]:
     return result
 
 
-def fetch_online_current(scenario: dict[str, Any], *, latitude: float, longitude: float, cfg: dict[str, Any] | None = None, path: str | Path = DEFAULT_DB) -> dict[str, Any]:
-    """Fetch the latest 15-minute weather-model point and derive wind/PV power.
+def _forecast_weather_fields(cfg: dict[str, Any], radiation: str) -> str:
+    winds = "wind_speed_80m,wind_speed_120m" if cfg.get("wind_speed_height_m") == 100 else "wind_speed_10m"
+    return f"temperature_2m,{winds},{radiation}"
 
-    Open-Meteo provides native 15-minute data in supported high-resolution model
-    regions; elsewhere the 15-minute values may be interpolated from hourly
-    model data. The returned provenance says so explicitly.
-    """
+
+def _forecast_weather_values(
+    values: dict[str, Any], units: dict[str, Any], cfg: dict[str, Any], radiation: str,
+) -> tuple[float, float, float]:
+    def checked(name: str, reference: str) -> float:
+        if _unit_key(units.get(name)) not in _EXPECTED_HISTORY_UNITS[reference]:
+            raise DataHubError(f"Open-Meteo unit mismatch for {name}: {units.get(name)!r}")
+        value = values.get(name)
+        minimum, maximum = _HISTORY_RANGES[reference]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not minimum <= value <= maximum:
+            raise DataHubError(f"Open-Meteo missing or invalid value for {name}")
+        return float(value)
+
+    if cfg.get("wind_speed_height_m") == 100:
+        wind = (checked("wind_speed_80m", "wind_speed_100m") + checked("wind_speed_120m", "wind_speed_100m")) / 2.0
+    else:
+        wind = checked("wind_speed_10m", "wind_speed_10m")
+    return wind, checked(radiation, "shortwave_radiation"), checked("temperature_2m", "temperature_2m")
+
+
+def fetch_online_current(scenario: dict[str, Any], *, latitude: float, longitude: float, cfg: dict[str, Any] | None = None, path: str | Path = DEFAULT_DB) -> dict[str, Any]:
+    """Fetch a verified, timestamped current-condition model point from Open-Meteo."""
     cfg = {**get_config(path), **(cfg or {})}
-    tz = resolve_timezone(cfg.get("timezone") or "Asia/Shanghai")
+    radiation = "shortwave_radiation_instant"
     payload = _json_get(
         OPEN_METEO_FORECAST,
         {
             "latitude": float(latitude),
             "longitude": float(longitude),
-            "minutely_15": "temperature_2m,wind_speed_10m,wind_speed_80m,shortwave_radiation",
-            "past_minutely_15": 2,
-            "forecast_minutely_15": 1,
+            "current": _forecast_weather_fields(cfg, radiation),
             "wind_speed_unit": "ms",
-            "timezone": cfg.get("timezone", "Asia/Shanghai"),
+            "timezone": cfg["timezone"],
+            "timeformat": "unixtime",
         },
+        timeout=10.0,
     )
-    series = payload.get("minutely_15") or {}
-    times = series.get("time") or []
-    now_local = datetime.now(tz)
-    selected = None
-    for i, raw_time in enumerate(times):
-        try:
-            parsed = datetime.fromisoformat(str(raw_time))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=tz)
-        except Exception:
-            continue
-        if parsed <= now_local:
-            selected = (i, parsed)
-    if selected is None and times:
-        parsed = datetime.fromisoformat(str(times[0]))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=tz)
-        selected = (0, parsed)
-    if selected is None:
-        raise DataHubError("online weather response contains no 15-minute data")
-    i, parsed = selected
-
-    def at(name: str) -> float | None:
-        values = series.get(name) or []
-        if i >= len(values) or values[i] is None:
-            return None
-        return float(values[i])
-
-    wind_speed = at("wind_speed_80m")
-    wind_height = "80m"
-    if wind_speed is None:
-        wind_speed = at("wind_speed_10m")
-        wind_height = "10m"
-    irradiance = at("shortwave_radiation")
-    temperature = at("temperature_2m")
-    if wind_speed is None or irradiance is None or temperature is None:
-        raise DataHubError("online weather response is missing wind speed, solar radiation or temperature")
+    current, units = payload.get("current"), payload.get("current_units")
+    if not isinstance(current, dict) or not isinstance(units, dict) or current.get("interval") != 900:
+        raise DataHubError("Open-Meteo did not supply current 15-minute model data")
+    stamp = current.get("time")
+    now = _utc_now()
+    if type(stamp) is not int or not 0 <= now.timestamp() - stamp <= 1800:
+        raise DataHubError("Open-Meteo current model timestamp is missing, future, or stale", failure_code="weather_time_unusable")
+    parsed = datetime.fromtimestamp(stamp, timezone.utc)
+    wind_speed, irradiance, temperature = _forecast_weather_values(current, units, cfg, radiation)
     wind_cap, pv_cap = _renewable_caps(scenario)
-    fetched_at = _utc_now().isoformat()
     record = {
-        "timestamp": parsed.astimezone(timezone.utc).isoformat(),
+        "timestamp": parsed.isoformat(),
         "wind_speed_ms": wind_speed,
         "irradiance_wm2": irradiance,
         "temperature_c": temperature,
@@ -910,18 +925,159 @@ def fetch_online_current(scenario: dict[str, Any], *, latitude: float, longitude
             "provider_url": OPEN_METEO_FORECAST,
             "dataset": "forecast_best_match",
             "model": "best_match",
-            "fetched_at": fetched_at,
-            "timezone": payload.get("timezone") or str(cfg.get("timezone") or "Asia/Shanghai"),
-            "provider_units": payload.get("minutely_15_units") or {},
+            "fetched_at": now.isoformat(),
+            "timezone": cfg["timezone"],
+            "provider_units": units,
+            "requested_latitude": latitude,
+            "requested_longitude": longitude,
             "latitude": payload.get("latitude", latitude),
             "longitude": payload.get("longitude", longitude),
-            "wind_height": wind_height,
+            "wind_height": "100m interpolated from 80m/120m" if cfg["wind_speed_height_m"] == 100 else "10m",
+            "irradiance_basis": "instantaneous GHI",
             "temporal_resolution": "15min",
             "resolution_note": "15-minute weather may be interpolated from hourly data outside native high-resolution regions",
             "power_semantics": "wind/PV are estimated from weather variables, not field power measurements",
         },
     }
     return ingest_measurement(record, path)
+
+
+def fetch_online_day_ahead_weather(
+    scenario: dict[str, Any], *, latitude: float, longitude: float, day: date, cfg: dict[str, Any],
+) -> tuple[dict[str, list[float]], dict[str, Any]]:
+    """Apply the forecast provider's radiation to the hour it actually covers."""
+    tz_name = cfg["timezone"]
+    tz = resolve_timezone(tz_name)
+    radiation = "shortwave_radiation"
+    fields = _forecast_weather_fields(cfg, radiation).split(",")
+    # For a dispatch hour starting at 12:00 the GHI sample ending at 13:00
+    # represents the correct energy interval. The last hour needs next midnight.
+    payload = _json_get(OPEN_METEO_FORECAST, {
+        "latitude": latitude, "longitude": longitude, "timezone": tz_name,
+        "start_date": day.isoformat(), "end_date": (day + timedelta(days=1)).isoformat(),
+        "hourly": ",".join(fields), "wind_speed_unit": "ms", "timeformat": "unixtime",
+    }, timeout=10.0)
+    hourly, units = payload.get("hourly"), payload.get("hourly_units")
+    if not isinstance(hourly, dict) or not isinstance(units, dict):
+        raise DataHubError("Open-Meteo response is missing hourly model data or units")
+    times = hourly.get("time")
+    if (
+        not isinstance(times, list) or any(type(value) is not int for value in times)
+        or len(set(times)) != len(times)
+        or any(not isinstance(hourly.get(field), list) or len(hourly[field]) != len(times) for field in fields)
+    ):
+        raise DataHubError("Open-Meteo hourly time and power inputs are misaligned")
+    indices = {stamp: index for index, stamp in enumerate(times)}
+    start = datetime.combine(day, datetime.min.time(), tzinfo=tz)
+    end = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=tz)
+    if end.timestamp() - start.timestamp() != 24 * 3600:
+        raise DataHubError("The selected local day does not have 24 dispatch hours")
+    wind_cap, pv_cap = _renewable_caps(scenario)
+    power: dict[str, list[float]] = {"wind": [], "pv": []}
+    for hour in range(24):
+        stamp = int(start.timestamp()) + hour * 3600
+        left, right = indices.get(stamp), indices.get(stamp + 3600)
+        if left is None or right is None:
+            raise DataHubError(f"Open-Meteo is missing local dispatch hour {hour:02d}:00 or its radiation interval end")
+        values = {field: hourly[field][right if field == radiation else left] for field in fields}
+        wind, ghi, temp = _forecast_weather_values(values, units, cfg, radiation)
+        power["wind"].append(wind_power_from_speed(wind, wind_cap, cfg))
+        power["pv"].append(pv_power_from_weather(ghi, temp, pv_cap, cfg))
+    return power, {
+        "status": "ok", "source_type": "model_forecast", "provider": "Open-Meteo",
+        "provider_url": OPEN_METEO_FORECAST, "target_date": day.isoformat(), "timezone": tz_name,
+        "fetched_at": _utc_now().isoformat(), "response_sha256": _canonical_payload_hash(payload),
+        "latitude": latitude, "longitude": longitude,
+        "grid_latitude": payload.get("latitude"), "grid_longitude": payload.get("longitude"),
+        "irradiance_basis": "GHI interval [hour, hour+1), provided at interval end",
+        "wind_height": "100m interpolated from 80m/120m" if cfg["wind_speed_height_m"] == 100 else "10m",
+    }
+
+
+def fetch_online_intraday_weather(
+    scenario: dict[str, Any], *, cfg: dict[str, Any], start: datetime, count: int,
+) -> tuple[dict[str, dict[int, float]], dict[str, Any]]:
+    """Read an as-of-now model forecast without creating observation records."""
+    radiation = "shortwave_radiation"
+    fields = _forecast_weather_fields(cfg, radiation).split(",")
+    start_utc = start.astimezone(timezone.utc)
+    from_utc = start_utc - timedelta(hours=2)
+    through_utc = start_utc + timedelta(minutes=15 * count)
+    payload = _json_get(OPEN_METEO_FORECAST, {
+        "latitude": cfg["latitude"], "longitude": cfg["longitude"], "timezone": "UTC",
+        "start_minutely_15": from_utc.strftime("%Y-%m-%dT%H:%M"),
+        "end_minutely_15": through_utc.strftime("%Y-%m-%dT%H:%M"),
+        "minutely_15": ",".join(fields),
+        "wind_speed_unit": "ms", "timeformat": "unixtime",
+    }, timeout=10.0)
+    rows, units = payload.get("minutely_15"), payload.get("minutely_15_units")
+    if not isinstance(rows, dict) or not isinstance(units, dict):
+        raise DataHubError("Open-Meteo did not return quarter-hour forecast fields and units")
+    times = rows.get("time")
+    if not isinstance(times, list) or any(type(stamp) is not int for stamp in times) \
+            or len(set(times)) != len(times) or any(
+                not isinstance(rows.get(field), list) or len(rows[field]) != len(times) for field in fields
+            ):
+        raise DataHubError("Open-Meteo quarter-hour forecasts have inconsistent timestamps or values")
+    by_time = {stamp: index for index, stamp in enumerate(times)}
+    wind_cap, pv_cap = _renewable_caps(scenario)
+    power: dict[str, dict[int, float]] = {"wind_kw": {}, "pv_kw": {}}
+    start_index = start.hour * 4 + start.minute // 15
+    epoch = int(start_utc.timestamp())
+    for offset in range(-min(start_index, 8), count):
+        stamp = epoch + offset * 900
+        left, right = by_time.get(stamp), by_time.get(stamp + 900)
+        if left is None or right is None:
+            if offset < 0:
+                continue
+            raise DataHubError("Open-Meteo quarter-hour forecast does not cover the requested horizon")
+        values = {field: rows[field][right if field == radiation else left] for field in fields}
+        try:
+            wind, ghi, temp = _forecast_weather_values(values, units, cfg, radiation)
+        except DataHubError:
+            if offset < 0:
+                continue
+            raise
+        power["wind_kw"][start_index + offset] = wind_power_from_speed(wind, wind_cap, cfg)
+        power["pv_kw"][start_index + offset] = pv_power_from_weather(ghi, temp, pv_cap, cfg)
+    return power, {
+        "provider": "Open-Meteo", "source_type": "model_forecast",
+        "fetched_at": _utc_now().isoformat(), "response_sha256": _canonical_payload_hash(payload),
+        "irradiance_basis": "mean over each following dispatch quarter, reported at interval end",
+        "resolution_note": "15-minute model values may be interpolated by the provider",
+    }
+
+
+def intraday_forecast_issues(path: str | Path, scope: str, through_block: int) -> list[dict[str, Any]]:
+    with _connect(path) as con:
+        rows = con.execute(
+            "SELECT issue_json FROM intraday_forecast_issues WHERE scope=? AND block_index<=? ORDER BY block_index",
+            (scope, through_block),
+        ).fetchall()
+    return [json.loads(row["issue_json"]) for row in rows]
+
+
+def save_intraday_forecast_issue(path: str | Path, scope: str, block: int, issue: dict[str, Any]) -> None:
+    with _connect(path) as con:
+        con.execute(
+            "INSERT INTO intraday_forecast_issues VALUES (?,?,?) ON CONFLICT(scope,block_index) DO NOTHING",
+            (scope, block, json.dumps(issue, allow_nan=False)),
+        )
+
+
+def live_dispatch_snapshot(path: str | Path, scope: str) -> dict[str, Any] | None:
+    with _connect(path) as con:
+        row = con.execute("SELECT snapshot_json FROM intraday_live_state WHERE scope=?", (scope,)).fetchone()
+    return json.loads(row["snapshot_json"]) if row else None
+
+
+def save_live_dispatch_snapshot(path: str | Path, scope: str, snapshot: dict[str, Any]) -> None:
+    with _connect(path) as con:
+        con.execute(
+            """INSERT INTO intraday_live_state VALUES (?,?)
+               ON CONFLICT(scope) DO UPDATE SET snapshot_json=excluded.snapshot_json""",
+            (scope, json.dumps(snapshot, allow_nan=False)),
+        )
 
 
 def _load_history_rows(load_history: Any) -> list[list[float]]:
@@ -977,6 +1133,8 @@ _EXPECTED_HISTORY_UNITS = {
     "temperature_2m": {"°c", "c", "degc"},
     "wind_speed_10m": {"m/s", "ms-1", "m/s-1"},
     "wind_speed_100m": {"m/s", "ms-1", "m/s-1"},
+    "wind_speed_80m": {"m/s", "ms-1", "m/s-1"},
+    "wind_speed_120m": {"m/s", "ms-1", "m/s-1"},
     "shortwave_radiation": {"w/m2", "wm-2"},
     "direct_radiation": {"w/m2", "wm-2"},
 }
@@ -984,6 +1142,8 @@ _HISTORY_RANGES = {
     "temperature_2m": (-100.0, 100.0),
     "wind_speed_10m": (0.0, 150.0),
     "wind_speed_100m": (0.0, 150.0),
+    "wind_speed_80m": (0.0, 150.0),
+    "wind_speed_120m": (0.0, 150.0),
     "shortwave_radiation": (0.0, 2000.0),
     "direct_radiation": (0.0, 2000.0),
 }
@@ -1020,8 +1180,13 @@ def _extract_provider_points(
     if len(set(response_times)) != len(response_times):
         raise DataHubError("Open-Meteo response contains duplicate hourly timestamps")
 
+    interpolate_wind = "wind_speed_100m" not in hourly and {"wind_speed_80m", "wind_speed_120m"} <= hourly.keys()
+    variables = list(HISTORY_VARIABLES)
+    if interpolate_wind:
+        variables.remove("wind_speed_100m")
+        variables.extend(("wind_speed_80m", "wind_speed_120m"))
     columns: dict[str, list[Any]] = {}
-    for variable in HISTORY_VARIABLES:
+    for variable in variables:
         unit = _unit_key(units.get(variable))
         if unit not in _EXPECTED_HISTORY_UNITS[variable]:
             raise DataHubError(f"Open-Meteo unit mismatch for {variable}: {units.get(variable)!r}")
@@ -1040,7 +1205,7 @@ def _extract_provider_points(
         if timestamp not in requested:
             continue
         point: dict[str, float] = {}
-        for variable in HISTORY_VARIABLES:
+        for variable in variables:
             value = columns[variable][index]
             if value is None or isinstance(value, bool):
                 invalid[timestamp] = f"{variable}:missing_or_non_numeric"
@@ -1055,13 +1220,17 @@ def _extract_provider_points(
                 invalid[timestamp] = f"{variable}:outside_physical_bounds"
                 break
             point[variable] = number
-        if len(point) == len(HISTORY_VARIABLES):
+        if len(point) == len(variables):
+            if interpolate_wind:
+                point["wind_speed_100m"] = (point.pop("wind_speed_80m") + point.pop("wind_speed_120m")) / 2.0
             complete[timestamp] = point
 
     return {
         "points": complete,
         "invalid": invalid,
-        "units": {variable: str(units[variable]) for variable in HISTORY_VARIABLES},
+        "units": {variable: str(units["wind_speed_80m" if interpolate_wind and variable == "wind_speed_100m" else variable])
+                  for variable in HISTORY_VARIABLES},
+        "wind_100m_basis": "interpolated_80m_120m" if interpolate_wind else "provider_100m",
         "response_timezone": response_timezone,
         "utc_offset_seconds": payload.get("utc_offset_seconds"),
         "resolved_location": {
@@ -1258,12 +1427,16 @@ def _fetch_stitched_history_payload(
             break
         request_start = missing[0][:10]
         request_end = missing[-1][:10]
+        variables = HISTORY_VARIABLES if source["source_type"] == "reanalysis" else (
+            tuple(name for name in HISTORY_VARIABLES if name != "wind_speed_100m")
+            + ("wind_speed_80m", "wind_speed_120m")
+        )
         params = {
             "latitude": float(latitude),
             "longitude": float(longitude),
             "start_date": request_start,
             "end_date": request_end,
-            "hourly": ",".join(HISTORY_VARIABLES),
+            "hourly": ",".join(variables),
             "wind_speed_unit": "ms",
             "temperature_unit": "celsius",
             "models": "best_match",
@@ -1309,6 +1482,7 @@ def _fetch_stitched_history_payload(
                 "source_type": source["source_type"],
                 "model": "best_match",
                 "fetched_at": fetched_at,
+                "wind_100m_basis": extracted["wind_100m_basis"],
             }
             filled += 1
         if final_units is None and filled:
@@ -1834,6 +2008,19 @@ def quarter_hour_baseline(forecast: dict[str, Any]) -> dict[str, list[float]]:
     return out
 
 
+def _iter_day_measurements(path: str | Path, start: datetime, end: datetime) -> Iterator[dict[str, Any]]:
+    """Stream the full replay day without the paged measurement view's limit."""
+    start_utc = start.astimezone(timezone.utc).isoformat()
+    end_utc = end.astimezone(timezone.utc).isoformat()
+    with _connect(path) as con:
+        rows = con.execute(
+            "SELECT * FROM measurements WHERE timestamp>=? AND timestamp<? ORDER BY timestamp",
+            (start_utc, end_utc),
+        )
+        for row in rows:
+            yield _row_to_measurement(row)
+
+
 def actual_series_for_day(
     forecast: dict[str, Any],
     *,
@@ -1842,6 +2029,8 @@ def actual_series_for_day(
     cfg: dict[str, Any] | None = None,
     path: str | Path = DEFAULT_DB,
     allow_simulation: bool = False,
+    source_mode: str | None = None,
+    latest_slot: int | None = None,
 ) -> tuple[dict[str, list[float]], dict[str, Any]]:
     """Build 96 quarter-hour actual series from raw measurements.
 
@@ -1855,17 +2044,20 @@ def actual_series_for_day(
     tz = resolve_timezone(cfg.get("timezone") or "Asia/Shanghai")
     start_local = datetime.combine(local_day, datetime.min.time(), tzinfo=tz)
     end_local = start_local + timedelta(days=1)
-    records = list_measurements(path, start=start_local, end=end_local, limit=10000)
+    records = _iter_day_measurements(path, start_local, end_local)
     actual = quarter_hour_baseline(forecast)
     qualities = ["forecast_baseline"] * 96
     sources = ["day_ahead_forecast"] * 96
     sample_counts = [0] * 96
+    last_sample_at: list[str | None] = [None] * 96
     field_priority = {key: [0] * 96 for key in ("wind_kw", "pv_kw", "load_kw")}
     buckets = {key: [[] for _ in range(96)] for key in ("wind_kw", "pv_kw", "load_kw")}
     source_marks: list[list[tuple[int, str, str]]] = [[] for _ in range(96)]
+    observed = {key: [False] * 96 for key in buckets}
     excluded_simulation_samples = 0
 
     wind_cap = pv_cap = 0.0
+    now = _utc_now()
     if isinstance(scenario, dict):
         wind_cap, pv_cap = _renewable_caps(scenario)
 
@@ -1890,11 +2082,25 @@ def actual_series_for_day(
         if not allow_simulation and ("simulat" in source_lower or "simulat" in quality_lower):
             excluded_simulation_samples += 1
             continue
+        is_weather = source_lower.startswith("open_meteo")
+        if source_mode is not None and source_lower.startswith("live_fused"):
+            # Legacy fused copies reused the weather timestamp and could
+            # relabel a load value that actually came from an earlier interval.
+            continue
+        weather_meta = rec.get("meta") or {}
+        if source_mode == "device" and is_weather:
+            continue
+        if source_mode == "online" and is_weather and any(
+            weather_meta.get(f"requested_{key}") != cfg.get(key) for key in ("latitude", "longitude")
+        ):
+            continue
         try:
             t = datetime.fromisoformat(str(rec["timestamp"]).replace("Z", "+00:00")).astimezone(tz)
         except Exception:
             continue
         if t.date() != local_day:
+            continue
+        if source_mode is not None and t > now:
             continue
         idx = t.hour * 4 + min(3, t.minute // 15)
         pr = priority(rec)
@@ -1903,13 +2109,15 @@ def actual_series_for_day(
             "pv_kw": rec.get("pv_kw"),
             "load_kw": rec.get("load_kw"),
         }
-        if values["wind_kw"] is None and rec.get("wind_speed_ms") is not None and wind_cap > 0:
+        if (values["wind_kw"] is None or is_weather) and rec.get("wind_speed_ms") is not None and wind_cap > 0:
             values["wind_kw"] = wind_power_from_speed(rec.get("wind_speed_ms"), wind_cap, cfg)
-        if values["pv_kw"] is None and rec.get("irradiance_wm2") is not None and pv_cap > 0:
+        if (values["pv_kw"] is None or is_weather) and rec.get("irradiance_wm2") is not None and pv_cap > 0:
             values["pv_kw"] = pv_power_from_weather(rec.get("irradiance_wm2"), rec.get("temperature_c"), pv_cap, cfg)
 
         touched = False
         for key, value in values.items():
+            if source_mode == "online" and ((key != "load_kw" and not is_weather) or (key == "load_kw" and is_weather)):
+                continue
             if value is None:
                 continue
             value = float(value)
@@ -1921,6 +2129,7 @@ def actual_series_for_day(
             touched = True
         if touched:
             sample_counts[idx] += 1
+            last_sample_at[idx] = rec["timestamp"]
             source_marks[idx].append((pr, str(rec.get("source") or "unknown"), str(rec.get("quality") or "unknown")))
 
     touched_slots = set()
@@ -1928,7 +2137,8 @@ def actual_series_for_day(
         for key in ("wind_kw", "pv_kw", "load_kw"):
             values = buckets[key][idx]
             if values:
-                actual[key][idx] = sum(values) / len(values)
+                actual[key][idx] = values[-1] if idx == latest_slot else sum(values) / len(values)
+                observed[key][idx] = True
                 touched_slots.add(idx)
         if source_marks[idx]:
             best = max(x[0] for x in source_marks[idx])
@@ -1943,8 +2153,10 @@ def actual_series_for_day(
         "excluded_simulation_samples": excluded_simulation_samples,
         "simulation_allowed": bool(allow_simulation),
         "samples_per_slot": sample_counts,
+        "last_sample_at": last_sample_at,
         "slot_quality": qualities,
         "slot_source": sources,
+        "slot_observed": observed,
         "aggregation": "15-minute arithmetic mean of highest-priority samples; wind/PV may be derived from measured environment",
-        "semantics": "missing 15-minute measurements fall back to the day-ahead forecast and are not marked as measured",
+        "semantics": "missing channels start with the day-ahead forecast; the controller may use a published intraday forecast, and neither is an observation",
     }

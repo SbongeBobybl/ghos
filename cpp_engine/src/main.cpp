@@ -1,3 +1,5 @@
+// JSON and its dependencies are built from the vendored headers.
+#define BOOST_ALL_NO_LIB
 #include <boost/json.hpp>
 #include <boost/json/src.hpp>
 #include <algorithm>
@@ -97,6 +99,8 @@ struct Electrolyzer {
 };
 struct Hydrogen {
     int bus{}; std::vector<double> demand; double smin{},smax{},sinit{},sterm{}; double chmax{},dismax{},eta_ch{1},eta_dis{1},loss{},decay{1}; double comp_ch{},comp_dis{},short_pen{},vent_pen{};
+    int midnight_index{-1};
+    double midnight_min{};
 };
 struct Grid { std::vector<double> buy,sell; double import_limit{},export_limit{},q_limit{}; };
 struct Scenario {
@@ -261,6 +265,7 @@ static DispatchResult solve_dispatch(const Scenario&s,const SolveOpts&o,const ch
                 ++counts[bi];auto candidate_order=ordinal++;if((candidate_order&127)==0)check_compute_budget();
                 double prod=0;for(size_t e=0;e<ne;++e)prod+=interp_h2(s.elys[e],combo[e]);
                 H2Step hs=h2_step(s,st.inventory,prod,t);if(!h2_inventory_in_bounds(s,hs.inventory))return;
+                if(t==s.h2.midnight_index&&hs.inventory<s.h2.midnight_min-1e-6)return;
                 auto cached=memo.get(combo,hs.compressor,available);const auto&net=*cached;if(!net.feasible)return;
                 double use=0;for(double p:net.used_renew)use+=p;
                 double curt=(avail-use)*s.dt,newcurt=st.cum_curt+curt;
@@ -353,6 +358,8 @@ static DispatchResult evaluate_gene(const Scenario& s, const std::vector<int>& g
         double prod=0;for(size_t e=0;e<ne;++e)prod+=interp_h2(s.elys[e],p[e]);
         H2Step h=h2_step(s,inventory,prod,t); out.h2[t]=h; inventory=h.inventory;
         if(!h2_inventory_in_bounds(s,inventory))violation+=1000.0;
+        if(t==s.h2.midnight_index&&inventory<s.h2.midnight_min-1e-6)
+            violation+=(s.h2.midnight_min-inventory)*10.0;
         std::vector<double> used(s.renewables.size());for(size_t r=0;r<used.size();++r)used[r]=s.renewables[r].available[t];
         NetworkEval net=memo?*(*memo)[t]->get(p,h.compressor,used):linear_network(s,t,p,h.compressor,used);out.lin[t]=net;evaluated++;
         if(!net.feasible)violation+=100.0;
@@ -459,6 +466,33 @@ static bj::object result_json(const Scenario&s,const DispatchResult&d,bool full,
 static bool extract_forecast_arrays(const bj::object& req,int periods,std::vector<double>&wind,std::vector<double>&pv,std::vector<double>&load,std::string&source);
 static Scenario apply_power_forecast(const Scenario& raw,const std::vector<double>&wind,const std::vector<double>&pv,const std::vector<double>&load);
 
+static bj::object no_day_ahead_candidate(const Scenario& s){
+    const std::vector<double> off(s.elys.size(),0.0);
+    bj::array issues;
+    for(int t=0;t<s.periods;++t){
+        std::vector<double> available;
+        for(const auto& asset:s.renewables)available.push_back(asset.available[t]);
+        const auto net=linear_network(s,t,off,0.0,available);
+        const auto ac=ac_bfs_period(s,t,off,0.0,net.used_renew);
+        if(net.feasible&&ac.passed)continue;
+        double ac_min=s.validation_vmin;
+        if(ac.vmin_bus)ac_min=std::max(ac_min,s.buses[s.bus_index.at(*ac.vmin_bus)].vmin);
+        issues.emplace_back(bj::object{
+            {"label",s.labels[t]},
+            {"linear_passed",net.feasible},{"linear_min_voltage_pu",net.vmin},
+            {"linear_min_voltage_bus",nullable(net.vmin_bus)},{"planning_v_min_pu",s.planning_vmin},
+            {"ac_passed",ac.passed},{"ac_min_voltage_pu",ac.vmin},
+            {"ac_min_voltage_bus",nullable(ac.vmin_bus)},{"validation_v_min_pu",ac_min},
+            {"ac_grid_import_kw",std::max(0.0,ac.grid_p_kw)},{"grid_import_limit_kw",s.grid.import_limit},
+        });
+    }
+    return bj::object{{"status","INFEASIBLE"},{"engine",ENGINE_VERSION},{"algorithm","NSGA-II"},
+        {"infeasibility_proven",false},{"diagnostics",bj::object{
+            {"network_baseline","forecast flow with electrolysis and compression set to zero"},
+            {"network_baseline_failed_intervals",std::move(issues)}
+        }}};
+}
+
 static bj::object run_optimize(const bj::object& req){
     Scenario raw=parse_scenario(obj(req,"scenario"));
     Scenario s=raw; std::vector<double>fw,fp,fl; std::string forecastSource; const bool forecastDriven=extract_forecast_arrays(req,raw.periods,fw,fp,fl,forecastSource);
@@ -475,14 +509,28 @@ static bj::object run_optimize(const bj::object& req){
     if(mode!="complete"){
         const bool specialBenchmark=boolean(options,"minimize_curtailment",false)||num(options,"cost_budget_yuan",-1.0)>0;
         if(specialBenchmark){SolveOpts o;o.beam_width=beam;o.minimize_curtail=boolean(options,"minimize_curtailment",false);double cb=num(options,"cost_budget_yuan",-1.0);if(cb>0)o.cost_budget=cb;auto d=solve_dispatch(s,o);if(!d.feasible)return bj::object{{"status","INFEASIBLE"},{"engine",ENGINE_VERSION},{"forecast_driven_day_ahead",forecastDriven}};auto out=result_json(s,d,false);out["computation_audit"].as_object()["forecast_driven_day_ahead"]=forecastDriven;out["computation_audit"].as_object()["benchmark_search_only"]=true;if(forecastDriven)out["computation_audit"].as_object()["forecast_source"]=forecastSource;return out;}
-        int population=std::max(28,integer(options,"population_size",36));int generations=std::max(12,integer(options,"generations",22));unsigned seed=(unsigned)std::max(1,integer(options,"random_seed",20260818));double crossover=clampd(num(options,"crossover_rate",0.88),0.0,1.0);double mutation=clampd(num(options,"mutation_rate",0.055),0.0001,0.5);auto ga=solve_nsga2(s,population,generations,seed,crossover,mutation);if(ga.front.empty())return bj::object{{"status","INFEASIBLE"},{"engine",ENGINE_VERSION},{"algorithm","NSGA-II"}};auto out=result_json(s,ga.selected.dispatch,false);out["solver"]=bj::object{{"name","Native C++ NSGA-II Fast"},{"version",ENGINE_VERSION},{"termination_condition","generation_limit_reached"},{"total_seconds",ga.solve_ms/1000.0},{"model_size",bj::object{{"population_size",ga.population},{"generations",ga.generations},{"crossover_rate",crossover},{"mutation_rate",mutation},{"fitness_evaluations",ga.evaluations},{"seed_beam_width",ga.seed_beam_width},{"requested_beam_width",beam},{"requested_beam_width_consumed_by_quick_nsga",false}}}};auto&a=out["computation_audit"].as_object();a["operational_optimizer"]="NSGA-II fast multi-objective genetic algorithm";a["nsga2_population_size"]=ga.population;a["nsga2_generations"]=ga.generations;a["nsga2_random_seed"]=ga.seed;a["nsga2_crossover_rate"]=crossover;a["nsga2_mutation_rate"]=mutation;a["nsga2_fitness_evaluations"]=ga.evaluations;a["nsga2_seed_beam_width"]=ga.seed_beam_width;a["requested_beam_width"]=beam;a["requested_beam_width_consumed_by_quick_nsga"]=false;a["forecast_driven_day_ahead"]=forecastDriven;if(forecastDriven)a["forecast_source"]=forecastSource;return out;
+        int population=std::max(28,integer(options,"population_size",36));int generations=std::max(12,integer(options,"generations",22));unsigned seed=(unsigned)std::max(1,integer(options,"random_seed",20260818));double crossover=clampd(num(options,"crossover_rate",0.88),0.0,1.0);double mutation=clampd(num(options,"mutation_rate",0.055),0.0001,0.5);auto ga=solve_nsga2(s,population,generations,seed,crossover,mutation);if(ga.front.empty())return no_day_ahead_candidate(s);auto out=result_json(s,ga.selected.dispatch,false);out["solver"]=bj::object{{"name","Native C++ NSGA-II Fast"},{"version",ENGINE_VERSION},{"termination_condition","generation_limit_reached"},{"total_seconds",ga.solve_ms/1000.0},{"model_size",bj::object{{"population_size",ga.population},{"generations",ga.generations},{"crossover_rate",crossover},{"mutation_rate",mutation},{"fitness_evaluations",ga.evaluations},{"seed_beam_width",ga.seed_beam_width},{"requested_beam_width",beam},{"requested_beam_width_consumed_by_quick_nsga",false}}}};auto&a=out["computation_audit"].as_object();a["operational_optimizer"]="NSGA-II fast multi-objective genetic algorithm";a["nsga2_population_size"]=ga.population;a["nsga2_generations"]=ga.generations;a["nsga2_random_seed"]=ga.seed;a["nsga2_crossover_rate"]=crossover;a["nsga2_mutation_rate"]=mutation;a["nsga2_fitness_evaluations"]=ga.evaluations;a["nsga2_seed_beam_width"]=ga.seed_beam_width;a["requested_beam_width"]=beam;a["requested_beam_width_consumed_by_quick_nsga"]=false;a["forecast_driven_day_ahead"]=forecastDriven;if(forecastDriven)a["forecast_source"]=forecastSource;return out;
     }
     int population=integer(options,"population_size",84);int generations=integer(options,"generations",72);unsigned seed=(unsigned)std::max(1,integer(options,"random_seed",20260818));double crossover=clampd(num(options,"crossover_rate",0.90),0.0,1.0);double mutation=clampd(num(options,"mutation_rate",0.045),0.0001,0.5);
-    auto ga=solve_nsga2(s,population,generations,seed,crossover,mutation);if(ga.front.empty())return bj::object{{"status","INFEASIBLE"},{"engine",ENGINE_VERSION},{"algorithm","NSGA-II"}};
+    auto ga=solve_nsga2(s,population,generations,seed,crossover,mutation);if(ga.front.empty())return no_day_ahead_candidate(s);
     int requested=std::max(3,integer(options,"pareto_points",7));std::vector<GAIndividual>front=ga.front;
     if((int)front.size()>requested){std::vector<GAIndividual>sampled;sampled.reserve(requested);for(int i=0;i<requested;++i){size_t idx=(size_t)std::llround((double)i*(front.size()-1)/std::max(1,requested-1));sampled.push_back(front[idx]);}front.swap(sampled);}
-    std::vector<bj::object>points;points.reserve(front.size());int selected=0;double selectedDist=INF;double cmin=INF,cmax=-INF,emin=INF,emax=-INF,vmin=INF,vmax=-INF;for(auto&x:front){cmin=std::min(cmin,x.dispatch.cost);cmax=std::max(cmax,x.dispatch.cost);emin=std::min(emin,x.dispatch.curt);emax=std::max(emax,x.dispatch.curt);vmin=std::min(vmin,x.dispatch.vdev);vmax=std::max(vmax,x.dispatch.vdev);}for(size_t i=0;i<front.size();++i){auto&x=front[i];double cn=(x.dispatch.cost-cmin)/std::max(1e-9,cmax-cmin),en=(x.dispatch.curt-emin)/std::max(1e-9,emax-emin),vn=(x.dispatch.vdev-vmin)/std::max(1e-12,vmax-vmin);double dist=std::sqrt(cn*cn+en*en+vn*vn);if(dist<selectedDist){selectedDist=dist;selected=(int)i;}bj::object schedule;for(size_t e=0;e<s.elys.size();++e)schedule[s.elys[e].id]=to_json(x.dispatch.ely_power[e]);points.push_back(bj::object{{"id","G"+std::to_string((int)i+1)},{"objectives",bj::object{{"dispatch_cost_yuan",x.dispatch.cost},{"curtailment_kwh",x.dispatch.curt},{"voltage_deviation_pu2h",x.dispatch.vdev},{"voltage_deviation_pu_h",x.dispatch.vdev}}},{"schedule_kw",schedule},{"constraint_violation",x.violation},{"rank",0},{"ac_snapshot",bj::object{{"passed","validated_on_selection"}}}});}
-    auto out=result_json(s,front[selected].dispatch,true,points,selected);auto&pp=out["pareto"].as_object();pp["algorithm"]=bj::object{{"name","NSGA-II"},{"representation","discrete electrolyzer operating-level chromosome"},{"objectives",bj::array{"dispatch_cost_yuan","curtailment_kwh","voltage_deviation_pu2h"}},{"constraint_handling","feasibility-first domination + sequential unit-commitment repair"},{"population_size",ga.population},{"generations",ga.generations},{"crossover_rate",crossover},{"mutation_rate",mutation},{"random_seed",ga.seed},{"engine",ENGINE_VERSION},{"exact_global_optimum_certificate",false}};pp["search_audit"]=bj::object{{"fitness_evaluations",ga.evaluations},{"population_size",ga.population},{"generations",ga.generations},{"wall_seconds",ga.solve_ms/1000.0},{"pareto_candidates",(int)ga.front.size()},{"returned_points",(int)front.size()}};
+    std::vector<bj::object>points;points.reserve(front.size());std::vector<std::pair<double,int>> candidate_rank;int selected=0;double selectedDist=INF;double cmin=INF,cmax=-INF,emin=INF,emax=-INF,vmin=INF,vmax=-INF;for(auto&x:front){cmin=std::min(cmin,x.dispatch.cost);cmax=std::max(cmax,x.dispatch.cost);emin=std::min(emin,x.dispatch.curt);emax=std::max(emax,x.dispatch.curt);vmin=std::min(vmin,x.dispatch.vdev);vmax=std::max(vmax,x.dispatch.vdev);}for(size_t i=0;i<front.size();++i){auto&x=front[i];double cn=(x.dispatch.cost-cmin)/std::max(1e-9,cmax-cmin),en=(x.dispatch.curt-emin)/std::max(1e-9,emax-emin),vn=(x.dispatch.vdev-vmin)/std::max(1e-12,vmax-vmin);double dist=std::sqrt(cn*cn+en*en+vn*vn);candidate_rank.emplace_back(dist,(int)i);if(dist<selectedDist){selectedDist=dist;selected=(int)i;}bj::object schedule;for(size_t e=0;e<s.elys.size();++e)schedule[s.elys[e].id]=to_json(x.dispatch.ely_power[e]);points.push_back(bj::object{{"id","G"+std::to_string((int)i+1)},{"objectives",bj::object{{"dispatch_cost_yuan",x.dispatch.cost},{"curtailment_kwh",x.dispatch.curt},{"voltage_deviation_pu2h",x.dispatch.vdev},{"voltage_deviation_pu_h",x.dispatch.vdev}}},{"schedule_kw",schedule},{"constraint_violation",x.violation},{"rank",0},{"ac_snapshot",bj::object{{"passed","validated_on_selection"}}}});}
+    auto out=result_json(s,front[selected].dispatch,true,points,selected);
+    const int nominalSelection=selected;
+    if(str(out,"status")=="VALIDATION_FAILED"){
+        std::sort(candidate_rank.begin(),candidate_rank.end());
+        for(const auto& [score,index]:candidate_rank){
+            if(index==nominalSelection)continue;
+            auto checked=result_json(s,front[index].dispatch,true,points,index);
+            if(str(checked,"status")=="AC_FEASIBLE_NATIVE"){
+                selected=index;
+                out=std::move(checked);
+                break;
+            }
+        }
+    }
+    auto&pp=out["pareto"].as_object();pp["algorithm"]=bj::object{{"name","NSGA-II"},{"representation","discrete electrolyzer operating-level chromosome"},{"objectives",bj::array{"dispatch_cost_yuan","curtailment_kwh","voltage_deviation_pu2h"}},{"constraint_handling","feasibility-first domination + sequential unit-commitment repair"},{"population_size",ga.population},{"generations",ga.generations},{"crossover_rate",crossover},{"mutation_rate",mutation},{"random_seed",ga.seed},{"engine",ENGINE_VERSION},{"exact_global_optimum_certificate",false}};pp["search_audit"]=bj::object{{"fitness_evaluations",ga.evaluations},{"population_size",ga.population},{"generations",ga.generations},{"wall_seconds",ga.solve_ms/1000.0},{"pareto_candidates",(int)ga.front.size()},{"returned_points",(int)front.size()},{"automatic_ac_fallback",selected!=nominalSelection}};
     out["solver"]=bj::object{{"name","Native C++ NSGA-II"},{"version",ENGINE_VERSION},{"termination_condition","generation_limit_reached"},{"total_seconds",ga.solve_ms/1000.0},{"model_size",bj::object{{"population_size",ga.population},{"generations",ga.generations},{"fitness_evaluations",ga.evaluations},{"seed_beam_width",ga.seed_beam_width},{"requested_beam_width",beam},{"requested_beam_width_consumed_by_nsga",false}}}};
     auto&audit=out["computation_audit"].as_object();audit["operational_optimizer"]="NSGA-II multi-objective genetic algorithm";audit["nsga2_population_size"]=ga.population;audit["nsga2_generations"]=ga.generations;audit["nsga2_fitness_evaluations"]=ga.evaluations;audit["nsga2_seed_beam_width"]=ga.seed_beam_width;audit["requested_beam_width"]=beam;audit["requested_beam_width_consumed_by_nsga"]=false;audit["forecast_driven_day_ahead"]=forecastDriven;audit["exact_global_optimum_certificate"]=false;audit["front_end_synthetic_results"]=false;if(forecastDriven)audit["forecast_source"]=forecastSource;return out;
 }
@@ -616,13 +664,38 @@ static bj::object forecast_json(const bj::object&req){
 static Scenario resample_quarter(const Scenario&s){Scenario q=s;q.periods=96;q.dt=.25;q.h2.decay=std::pow(std::max(0.0,1.0-q.h2.loss),q.dt);q.labels.clear();for(int k=0;k<96;++k){std::ostringstream z;z<<std::setw(2)<<std::setfill('0')<<(k/4)<<":"<<std::setw(2)<<std::setfill('0')<<((k%4)*15);q.labels.push_back(z.str());}q.load_mult=quarter_vector(s.load_mult);for(auto&r:q.renewables)r.available=quarter_vector(r.available);q.h2.demand=quarter_vector(s.h2.demand);q.grid.buy=quarter_vector(s.grid.buy);q.grid.sell=quarter_vector(s.grid.sell);for(auto&e:q.elys){e.min_up=std::max(1,(int)std::ceil(e.min_up*4.0));e.min_down=std::max(1,(int)std::ceil(e.min_down*4.0));e.initial_duration*=4;}return q;}
 static Scenario slice_scenario(const Scenario&s,int start,int count,const std::vector<double>*wind_actual=nullptr,const std::vector<double>*pv_actual=nullptr,const std::vector<double>*load_actual=nullptr){Scenario q=s;q.periods=count;q.labels.assign(s.labels.begin()+start,s.labels.begin()+start+count);q.load_mult.assign(s.load_mult.begin()+start,s.load_mult.begin()+start+count);double windcap=0,pvcap=0;for(const auto&x:s.renewables){if(x.kind=="wind")windcap+=x.rated;else if(x.kind=="pv")pvcap+=x.rated;}for(auto&r:q.renewables){auto it=std::find_if(s.renewables.begin(),s.renewables.end(),[&](const Renewable&x){return x.id==r.id;});r.available.assign(it->available.begin()+start,it->available.begin()+start+count);if(r.kind=="wind"&&wind_actual){double share=windcap>EPS?r.rated/windcap:0;for(int k=0;k<count;++k)r.available[k]=std::min(r.rated,(*wind_actual)[start+k]*share);}if(r.kind=="pv"&&pv_actual){double share=pvcap>EPS?r.rated/pvcap:0;for(int k=0;k<count;++k)r.available[k]=std::min(r.rated,(*pv_actual)[start+k]*share);}}if(load_actual){double base=0;for(auto&b:s.buses)base+=b.p_load;for(int k=0;k<count;++k)q.load_mult[k]=base>0?(*load_actual)[start+k]/base:q.load_mult[k];}q.h2.demand.assign(s.h2.demand.begin()+start,s.h2.demand.begin()+start+count);q.grid.buy.assign(s.grid.buy.begin()+start,s.grid.buy.begin()+start+count);q.grid.sell.assign(s.grid.sell.begin()+start,s.grid.sell.begin()+start+count);return q;}
 
-static double recent_relative_bias(const std::vector<double>&forecast,const std::vector<double>&actual,int observed_exclusive,int max_points=8,double floor=5.0){
-    if(observed_exclusive<=0)return 0.0;int start=std::max(0,observed_exclusive-max_points);double sw=0,se=0;int rank=0;
-    for(int i=observed_exclusive-1;i>=start;--i,++rank){if(std::abs(forecast[i])<floor)continue;double w=std::pow(0.72,rank);double e=actual[i]/std::max(floor,forecast[i])-1.0;se+=w*clampd(e,-0.8,0.8);sw+=w;}
-    return sw>EPS?se/sw:0.0;
+static std::vector<bool> observed_channel(const bj::value& source, const char* key, int periods){
+    std::vector<bool> observed(periods, true);
+    if(!source.is_object())return observed;
+    const auto* mask=source.as_object().if_contains("slot_observed");
+    if(!mask)return observed;
+    const auto* channel=mask->is_object()?mask->as_object().if_contains(key):nullptr;
+    if(!channel||!channel->is_array()||channel->as_array().size()!=observed.size())
+        throw std::runtime_error("invalid rolling observation mask");
+    for(int i=0;i<periods;++i)observed[i]=channel->as_array()[i].as_bool();
+    return observed;
 }
-static double previous_forecast_error(const std::vector<double>&wf,const std::vector<double>&pf,const std::vector<double>&lf,const std::vector<double>&wa,const std::vector<double>&pa,const std::vector<double>&la,int i){
-    if(i<0)return 0.0;double er=0;if(wf[i]>5)er=std::max(er,std::abs(wa[i]-wf[i])/wf[i]);if(pf[i]>20)er=std::max(er,std::abs(pa[i]-pf[i])/pf[i]);if(lf[i]>5)er=std::max(er,std::abs(la[i]-lf[i])/lf[i]);return er;
+
+static std::optional<double> recent_relative_bias(const std::vector<double>&forecast,const std::vector<double>&actual,
+                                                 const std::vector<bool>&available,int observed_exclusive,double floor){
+    const int start=std::max(0,observed_exclusive-8);
+    double weight_sum=0.0,error_sum=0.0;
+    for(int i=observed_exclusive-1;i>=start;--i){
+        if(!available[i]||forecast[i]<floor)continue;
+        double weight=std::pow(0.72,observed_exclusive-1-i);
+        error_sum+=weight*clampd(actual[i]/forecast[i]-1.0,-0.8,0.8);
+        weight_sum+=weight;
+    }
+    return weight_sum>EPS?std::optional<double>(error_sum/weight_sum):std::nullopt;
+}
+
+static void accumulate_forecast_error(std::optional<double>& error, const std::vector<double>& forecast,
+                                      const std::vector<double>& actual, const std::vector<bool>& available,
+                                      int i, double floor){
+    if(i<0||!available[i]||std::max(forecast[i],actual[i])<floor)return;
+    // Display a finite relative error even for unexpected generation from a
+    // forecast near zero. The floor prevents night-time noise dominating.
+    error=std::max(error.value_or(0.0),std::abs(actual[i]-forecast[i])/std::max(forecast[i],floor));
 }
 
 static DispatchResult dispatch_from_confirmed_day_ahead(const Scenario& s,const bj::object& req){
@@ -754,6 +827,53 @@ static bj::object response_benchmark_json(const bj::object& req){
     return bj::object{{"status","OK"},{"engine",ENGINE_VERSION},{"response_model","PEM-priority control-reference allocation; all devices obey configured ramp rates; not electrochemical transient simulation"},{"initial_load_fraction",initial_fraction},{"requested_step_kw",requested},{"one_second_absorption_pct",oneSec},{"sixty_second_absorption_pct",sixtySec},{"settling_seconds_95",settling},{"curve",std::move(curve)}};
 }
 
+struct IntradayForecastIssue {
+    int start{};
+    std::vector<double> wind, pv, load;
+};
+
+constexpr int INTRADAY_DAY_STEPS=96;
+constexpr int INTRADAY_FORECAST_STEPS=16;
+constexpr int INTRADAY_MPC_STEPS=8;
+
+template <class T>
+static void append_next_day_prefix(std::vector<T>& values){
+    for(int i=0;i<INTRADAY_MPC_STEPS-1;++i){
+        T value=values[i];
+        values.push_back(std::move(value));
+    }
+}
+
+static void extend_intraday_planning_day(Scenario& planning){
+    append_next_day_prefix(planning.load_mult);
+    append_next_day_prefix(planning.h2.demand);
+    append_next_day_prefix(planning.grid.buy);
+    append_next_day_prefix(planning.grid.sell);
+    for(auto& asset:planning.renewables)append_next_day_prefix(asset.available);
+    for(int i=0;i<INTRADAY_MPC_STEPS-1;++i)planning.labels.push_back("次日 "+planning.labels[i]);
+    planning.periods=static_cast<int>(planning.labels.size());
+}
+
+static std::vector<IntradayForecastIssue> read_intraday_issues(const bj::array& issues){
+    std::vector<IntradayForecastIssue> out;
+    int previous=-1;
+    for(const auto& item:issues){
+        const auto& issue=item.as_object();
+        const int start=integer(issue,"start_index",-1);
+        if(start<=previous||start>=INTRADAY_DAY_STEPS)throw std::runtime_error("invalid intraday forecast issue start");
+        auto channel=[&](const char* key){
+            auto values=nums(arr(issue,key));
+            if(static_cast<int>(values.size())!=INTRADAY_FORECAST_STEPS||std::any_of(values.begin(),values.end(),
+                [](double value){return !std::isfinite(value)||value<0;}))
+                throw std::runtime_error("invalid intraday forecast issue channel");
+            return values;
+        };
+        out.push_back({start,channel("wind_kw"),channel("pv_kw"),channel("load_kw")});
+        previous=start;
+    }
+    return out;
+}
+
 static bj::object multiscale_json(const bj::object&req){
     struct RollingProgressScope{~RollingProgressScope(){active_rolling_index=-1;active_rolling_total=0;}}progressScope;
     Scenario raw=parse_scenario(obj(req,"scenario"));bj::object options;if(auto it=req.find("options");it!=req.end()&&it->value().is_object())options=it->value().as_object();
@@ -767,6 +887,23 @@ static bj::object multiscale_json(const bj::object&req){
     Scenario q=resample_quarter(hourly);
     const auto terminalReserve=terminal_inventory_reserve(q);
     const auto windf=quarter_vector(dayWind),pvf=quarter_vector(dayPv),loadf=quarter_vector(dayLoad);
+    const auto issueInput=req.find("intraday_forecast_issues");
+    const bool usePublishedForecast=issueInput!=req.end();
+    const auto issues=usePublishedForecast?read_intraday_issues(issueInput->value().as_array()):std::vector<IntradayForecastIssue>{};
+    const auto* controlInput=req.if_contains("prior_live_controls");
+    const auto* priorControls=controlInput?&controlInput->as_array():nullptr;
+    bj::array liveControls;
+    int newMpcSolves=0;
+    size_t nextIssue=0;
+    const IntradayForecastIssue* activeIssue=nullptr;
+    Scenario planning=q;
+    auto planningWind=windf,planningPv=pvf,planningLoad=loadf;
+    if(usePublishedForecast){
+        extend_intraday_planning_day(planning);
+        append_next_day_prefix(planningWind);
+        append_next_day_prefix(planningPv);
+        append_next_day_prefix(planningLoad);
+    }
     // In simulation/backtest mode the scenario target-day curves are the realised measurements.
     // A live caller may override all 96 quarter-hour actual arrays; rollingSteps ensures
     // measurements beyond the current live interval are never consumed by the controller.
@@ -775,6 +912,14 @@ static bj::object multiscale_json(const bj::object&req){
     if(externalActual){winda=std::move(liveWind);pva=std::move(livePv);loada=std::move(liveLoad);}
     bj::value actualSource=externalActual?bj::value("external_measurement_series"):bj::value("scenario_target_day_simulation");
     if(auto ait=req.find("actual_source");ait!=req.end()) actualSource=ait->value();
+    const auto windObserved=observed_channel(actualSource,"wind_kw",96);
+    const auto pvObserved=observed_channel(actualSource,"pv_kw",96);
+    const auto loadObserved=observed_channel(actualSource,"load_kw",96);
+    for(int k=0;k<96;++k){
+        if(!windObserved[k])winda[k]=windf[k];
+        if(!pvObserved[k])pva[k]=pvf[k];
+        if(!loadObserved[k])loada[k]=loadf[k];
+    }
     std::vector<std::vector<double>>baseq(hourly.elys.size(),std::vector<double>(96));for(size_t e=0;e<hourly.elys.size();++e)for(int k=0;k<96;++k)baseq[e][k]=da.ely_power[e][std::min(23,k/4)];std::vector<std::vector<double>>mpc=baseq;
     std::vector<double>inv(96,0),vmin(96,0),vmax(96,0),rtResidual(96,0),rtRequested(96,0),rollWind=windf,rollPv=pvf,rollLoad=loadf;std::vector<std::optional<double>>vminNonSlack(96),vmaxNonSlack(96);std::vector<std::optional<int>>vminNonSlackBus(96),vmaxNonSlackBus(96);double current_inv=hourly.h2.sinit;std::vector<double>current_p(hourly.elys.size());std::vector<int>age(hourly.elys.size());for(size_t e=0;e<current_p.size();++e){current_p[e]=hourly.elys[e].initial_power;age[e]=hourly.elys[e].initial_on?std::max(1,hourly.elys[e].initial_duration*4):-std::max(1,hourly.elys[e].initial_duration*4);}
     std::vector<int>triggers;std::vector<double>mpc_ms;double rt_us_total=0;int rt_count=0,scheduled_ok=0,fallbacks=0;bj::array events,windows;
@@ -783,45 +928,136 @@ static bj::object multiscale_json(const bj::object&req){
     bj::array limitViolations;bool degraded=false;
     std::vector<H2Step>executedHydrogen(rollingSteps);
     std::vector<NetworkEval>executedNetwork(rollingSteps);
+    int lastObserved=-1;
     for(int k=0;k<rollingSteps;++k){
         check_compute_budget();active_rolling_index=k;active_rolling_total=rollingSteps;
         emit_progress("native_rolling_start",k,rollingSteps,std::string("滚动窗口 ")+std::to_string(k+1)+"/"+std::to_string(rollingSteps));
         const int observed=k; // measurements [0, k-1] are available before solving interval k; no future leakage.
-        const double bw=recent_relative_bias(windf,winda,observed,8,5.0),bp=recent_relative_bias(pvf,pva,observed,8,20.0),bl=recent_relative_bias(loadf,loada,observed,8,5.0);
-        const double priorError=previous_forecast_error(windf,pvf,loadf,winda,pva,loada,k-1);
+        const auto windBias=recent_relative_bias(windf,winda,windObserved,observed,5.0);
+        const auto pvBias=recent_relative_bias(pvf,pva,pvObserved,observed,20.0);
+        const auto loadBias=recent_relative_bias(loadf,loada,loadObserved,observed,5.0);
+        const double bw=windBias.value_or(0.0),bp=pvBias.value_or(0.0),bl=loadBias.value_or(0.0);
+        std::optional<double> priorError;
+        accumulate_forecast_error(priorError,usePublishedForecast?rollWind:windf,winda,windObserved,k-1,5.0);
+        accumulate_forecast_error(priorError,usePublishedForecast?rollPv:pvf,pva,pvObserved,k-1,20.0);
+        accumulate_forecast_error(priorError,usePublishedForecast?rollLoad:loadf,loada,loadObserved,k-1,5.0);
+        const bj::value priorErrorPct=priorError?bj::value(*priorError*100):bj::value(nullptr);
         const double priorVoltage=(k>0&&vminNonSlack[k-1]&&vmaxNonSlack[k-1])?std::max(std::abs(*vminNonSlack[k-1]-1.0),std::abs(*vmaxNonSlack[k-1]-1.0)):0.0;
-        const bool event_trigger=std::max(priorError,priorVoltage)>trigger;
-        int count=std::min(horizon,96-k);
-        std::vector<double>wupd=windf,pupd=pvf,lupd=loadf;
-        for(int j=k;j<std::min(96,k+count);++j){double decay=std::exp(-0.30*(j-k));wupd[j]=std::max(0.0,windf[j]*(1+bw*decay));pupd[j]=std::max(0.0,pvf[j]*(1+bp*decay));lupd[j]=std::max(0.0,loadf[j]*(1+bl*decay));}
+        const bool event_trigger=std::max(priorError.value_or(0.0),priorVoltage)>trigger;
+        const int count=usePublishedForecast?INTRADAY_MPC_STEPS:std::min(horizon,96-k);
+        auto wupd=planningWind,pupd=planningPv,lupd=planningLoad;
+        if(usePublishedForecast){
+            while(nextIssue<issues.size()&&issues[nextIssue].start<=k)activeIssue=&issues[nextIssue++];
+            if(activeIssue&&k>=activeIssue->start+static_cast<int>(activeIssue->wind.size()))activeIssue=nullptr;
+            if(activeIssue){
+                const int first=k-activeIssue->start;
+                const int covered=std::min(count,static_cast<int>(activeIssue->wind.size())-first);
+                for(int j=0;j<covered;++j){
+                    wupd[k+j]=activeIssue->wind[first+j];
+                    pupd[k+j]=activeIssue->pv[first+j];
+                    lupd[k+j]=activeIssue->load[first+j];
+                }
+            }
+        }else{
+            for(int j=k;j<k+count;++j){
+                const double decay=std::exp(-0.30*(j-k));
+                wupd[j]=std::max(0.0,windf[j]*(1+bw*decay));
+                pupd[j]=std::max(0.0,pvf[j]*(1+bp*decay));
+                lupd[j]=std::max(0.0,loadf[j]*(1+bl*decay));
+            }
+        }
         rollWind[k]=wupd[k];rollPv[k]=pupd[k];rollLoad[k]=lupd[k];
-        Scenario h=slice_scenario(q,k,count,&wupd,&pupd,&lupd);h.h2.sinit=current_inv;
+        if(usePublishedForecast){
+            if(!windObserved[k])winda[k]=rollWind[k];
+            if(!pvObserved[k])pva[k]=rollPv[k];
+            if(!loadObserved[k])loada[k]=rollLoad[k];
+        }
+        Scenario h=slice_scenario(planning,k,count,&wupd,&pupd,&lupd);h.h2.sinit=current_inv;
         double ref_terminal=current_inv;if(!da.h2.empty()){int href=std::min(23,(k+count-1)/4);ref_terminal=da.h2[href].inventory;}
         // Track the confirmed day-ahead inventory softly, while protecting
         // the necessary reachability reserve and the actual day-end target hard.
-        h.h2.sterm=terminalReserve[k+count];
+        const bool crossesMidnight=k+count>INTRADAY_DAY_STEPS;
+        h.h2.sterm=crossesMidnight?h.h2.smin:terminalReserve[k+count];
+        if(crossesMidnight){
+            h.h2.midnight_index=INTRADAY_DAY_STEPS-1-k;
+            h.h2.midnight_min=hourly.h2.sterm;
+        }
         for(size_t e=0;e<h.elys.size();++e){h.elys[e].initial_power=current_p[e];h.elys[e].initial_on=current_p[e]>EPS;h.elys[e].initial_duration=std::max(1,std::abs(age[e]));}
         int localPop=event_trigger?std::max(mpcPop,36):mpcPop;
         int localGen=event_trigger?std::max(mpcGen,16):mpcGen;
         unsigned localSeed=(unsigned)(20260818u + (unsigned)k*7919u + (event_trigger?104729u:0u));
-        auto gaMpc=solve_nsga2(h,localPop,localGen,localSeed,0.88,0.060,ref_terminal,55.0);
-        DispatchResult d; if(!gaMpc.front.empty()) d=gaMpc.selected.dispatch;
-        double elapsed=gaMpc.solve_ms;mpc_ms.push_back(elapsed);
-        if(d.feasible){for(size_t e=0;e<h.elys.size();++e)mpc[e][k]=d.ely_power[e][0];scheduled_ok++;if(event_trigger)triggers.push_back(k);}else{fallbacks++;for(size_t e=0;e<h.elys.size();++e)mpc[e][k]=baseq[e][k];}
-        bj::array wl,ww,wp,wload,aw,ap,al;for(int j=k;j<std::min(96,k+count);++j){wl.push_back(bj::value(q.labels[j]));ww.push_back(wupd[j]);wp.push_back(pupd[j]);wload.push_back(lupd[j]);if(j==k){aw.push_back(winda[j]);ap.push_back(pva[j]);al.push_back(loada[j]);}else{aw.push_back(nullptr);ap.push_back(nullptr);al.push_back(nullptr);}}
-        windows.push_back(bj::object{{"index",k},{"label",q.labels[k]},{"observed_through",k>0?q.labels[k-1]:"none"},{"labels",wl},{"wind_forecast_kw",ww},{"pv_forecast_kw",wp},{"load_forecast_kw",wload},{"wind_actual_kw",aw},{"pv_actual_kw",ap},{"load_actual_kw",al},{"wind_bias",bw},{"pv_bias",bp},{"load_bias",bl},{"prior_forecast_error_pct",priorError*100},{"prior_voltage_deviation_pct",priorVoltage*100},{"event_trigger",event_trigger},{"optimizer","NSGA-II MPC"},{"population_size",localPop},{"generations",localGen},{"solve_ms",elapsed},{"feasible",d.feasible}});
-        events.push_back(bj::object{{"index",k},{"label",q.labels[k]},{"forecast_error_pct",priorError*100},{"voltage_deviation_pct",priorVoltage*100},{"optimizer","NSGA-II MPC"},{"solve_ms",elapsed},{"horizon_steps",count},{"action",d.feasible?(event_trigger?"EVENT_TRIGGERED_NSGA2_MPC":"SCHEDULED_NSGA2_MPC"):"DAY_AHEAD_FALLBACK"},{"feasible",d.feasible}});
+        const auto* saved=priorControls&&k<static_cast<int>(priorControls->size())?&(*priorControls)[k].as_object():nullptr;
+        std::vector<double> nominal(h.elys.size(),0.0), preview;
+        bool mpcFeasible=false;
+        double elapsed=0.0;
+        if(saved){
+            nominal=nums(arr(*saved,"nominal"));
+            preview=nums(arr(*saved,"preview"));
+            if(nominal.size()!=h.elys.size())throw std::runtime_error("invalid saved live MPC state");
+            mpcFeasible=boolean(*saved,"mpc_feasible",false);
+            elapsed=num(*saved,"mpc_solve_ms");
+        }else{
+            auto gaMpc=solve_nsga2(h,localPop,localGen,localSeed,0.88,0.060,ref_terminal,55.0);
+            ++newMpcSolves;
+            elapsed=gaMpc.solve_ms;
+            mpcFeasible=!gaMpc.front.empty()&&gaMpc.selected.dispatch.feasible;
+            if(mpcFeasible){
+                preview.assign(count,0.0);
+                const auto& power=gaMpc.selected.dispatch.ely_power;
+                for(size_t e=0;e<power.size();++e){
+                    nominal[e]=power[e][0];
+                    for(int j=0;j<count;++j)preview[j]+=power[e][j];
+                }
+            }else{
+                for(size_t e=0;e<nominal.size();++e)nominal[e]=baseq[e][k];
+            }
+        }
+        mpc_ms.push_back(elapsed);
+        if(mpcFeasible){scheduled_ok++;if(event_trigger)triggers.push_back(k);}else{fallbacks++;}
+        bj::array wl,ww,wp,wload,aw,ap,al;for(int j=k;j<k+count;++j){wl.push_back(bj::value(planning.labels[j]));ww.push_back(wupd[j]);wp.push_back(pupd[j]);wload.push_back(lupd[j]);aw.push_back(j==k&&windObserved[j]?bj::value(winda[j]):bj::value(nullptr));ap.push_back(j==k&&pvObserved[j]?bj::value(pva[j]):bj::value(nullptr));al.push_back(j==k&&loadObserved[j]?bj::value(loada[j]):bj::value(nullptr));}
+        windows.push_back(bj::object{{"index",k},{"label",q.labels[k]},{"observed_through",lastObserved>=0?q.labels[lastObserved]:"none"},{"labels",wl},{"wind_forecast_kw",ww},{"pv_forecast_kw",wp},{"load_forecast_kw",wload},{"wind_actual_kw",aw},{"pv_actual_kw",ap},{"load_actual_kw",al},{"wind_bias",nullable(windBias)},{"pv_bias",nullable(pvBias)},{"load_bias",nullable(loadBias)},{"prior_forecast_error_pct",priorErrorPct},{"prior_voltage_deviation_pct",priorVoltage*100},{"event_trigger",event_trigger},{"optimizer","NSGA-II MPC"},{"population_size",localPop},{"generations",localGen},{"solve_ms",elapsed},{"feasible",mpcFeasible}});
+        if(usePublishedForecast){
+            auto& window=windows.back().as_object();
+            window["forecast_issue_start_index"]=activeIssue?bj::value(activeIssue->start):bj::value(nullptr);
+            window["wind_bias"]=nullptr;
+            window["pv_bias"]=nullptr;
+            window["load_bias"]=nullptr;
+            window["mpc_reused"]=saved!=nullptr;
+            window["inventory_before_kg"]=current_inv;
+            window["inherited_power_kw"]=to_json(current_p);
+            if(mpcFeasible)window["planned_electrolyzer_kw"]=to_json(preview);
+        }
+        if(windObserved[k]||pvObserved[k]||loadObserved[k])lastObserved=k;
+        events.push_back(bj::object{{"index",k},{"label",q.labels[k]},{"forecast_error_pct",priorErrorPct},{"voltage_deviation_pct",priorVoltage*100},{"optimizer","NSGA-II MPC"},{"solve_ms",elapsed},{"horizon_steps",count},{"action",mpcFeasible?(event_trigger?"EVENT_TRIGGERED_NSGA2_MPC":"SCHEDULED_NSGA2_MPC"):"DAY_AHEAD_FALLBACK"},{"feasible",mpcFeasible}});
         // Actual measurement for interval k arrives after the MPC action; local feedback absorbs the remaining instantaneous mismatch.
-        auto rt0=Clock::now();double actual_renew=winda[k]+pva[k],forecast_renew=rollWind[k]+rollPv[k],delta=(actual_renew-forecast_renew)-(loada[k]-rollLoad[k]);
-        std::vector<double>rtInitial(q.elys.size(),0.0);for(size_t e=0;e<q.elys.size();++e)rtInitial[e]=mpc[e][k];
+        auto rt0=Clock::now();
+        double delta=(windObserved[k]?winda[k]-rollWind[k]:0.0)
+                    +(pvObserved[k]?pva[k]-rollPv[k]:0.0)
+                    -(loadObserved[k]?loada[k]-rollLoad[k]:0.0);
+        auto rtInitial=saved?nums(arr(*saved,"power_kw")):nominal;
+        if(rtInitial.size()!=nominal.size())throw std::runtime_error("invalid saved live feedback state");
         Scenario observedCase=q;double observedBase=0;for(const auto&bus:q.buses)observedBase+=bus.p_load;
         if(observedBase>EPS)observedCase.load_mult[k]=loada[k]/observedBase;
         double observedWindCap=0,observedPvCap=0;for(const auto&r:q.renewables){if(r.kind=="wind")observedWindCap+=r.rated;else if(r.kind=="pv")observedPvCap+=r.rated;}
         for(auto&r:observedCase.renewables){if(r.kind=="wind")r.available[k]=observedWindCap>EPS?std::min(r.rated,winda[k]*r.rated/observedWindCap):0;else if(r.kind=="pv")r.available[k]=observedPvCap>EPS?std::min(r.rated,pva[k]*r.rated/observedPvCap):0;}
         bool rtFeasible=false,rtFiltered=false;
-        auto rt=safe_realtime_balance(observedCase,k,current_inv,current_p,age,rtInitial,delta,realtime_interval_seconds,terminalReserve[k+1],rtFeasible,rtFiltered);
+        RealtimeBalanceResult rt;
+        if(saved&&k<rollingSteps-1){
+            rt.power_kw=rtInitial;
+            rt.residual_kw=num(*saved,"residual_kw");
+            rt.interval_redispatch=boolean(*saved,"interval_redispatch",false);
+            rt.limits_respected=boolean(*saved,"limits_respected",true);
+            rt.rejection=obj(*saved,"rejection");
+            rtFiltered=boolean(*saved,"safety_filtered",false);
+            rtFeasible=true;
+        }else{
+            double remaining=delta;
+            for(size_t e=0;e<nominal.size();++e)remaining-=rtInitial[e]-nominal[e];
+            rt=safe_realtime_balance(observedCase,k,current_inv,current_p,age,rtInitial,remaining,
+                realtime_interval_seconds,terminalReserve[k+1],rtFeasible,rtFiltered);
+        }
         double localResponseUs=std::chrono::duration<double,std::micro>(Clock::now()-rt0).count();
-        if(!rtFeasible){
+        if(!rtFeasible&&!saved){
             // Re-plan the current interval from actual inherited state. This
             // is explicitly NOT a successful seconds-scale local response.
             rt=safe_realtime_balance(observedCase,k,current_inv,current_p,age,rtInitial,delta,
@@ -830,6 +1066,12 @@ static bj::object multiscale_json(const bj::object&req){
         if(!rtFeasible)return bj::object{{"status","INFEASIBLE_INTRADAY_EXECUTION"},{"engine",ENGINE_VERSION},
             {"reason","no executable current-interval candidate satisfies joint device, inventory and actual-network constraints"},
             {"replay_constraints",rt.rejection}};
+        if(priorControls){
+            liveControls.push_back(bj::object{{"nominal",to_json(nominal)},{"preview",to_json(preview)},
+                {"mpc_feasible",mpcFeasible},{"mpc_solve_ms",elapsed},{"power_kw",to_json(rt.power_kw)},
+                {"residual_kw",rt.residual_kw},{"interval_redispatch",rt.interval_redispatch},
+                {"limits_respected",rt.limits_respected},{"safety_filtered",rtFiltered},{"rejection",rt.rejection}});
+        }
         windows.back().as_object()["realtime_safety_feasible"]=rtFeasible;
         windows.back().as_object()["realtime_safety_filtered"]=rtFiltered;
         windows.back().as_object()["terminal_reachability_reserve_kg"]=terminalReserve[k+1];
@@ -893,11 +1135,18 @@ static bj::object multiscale_json(const bj::object&req){
     bj::array labels;for(int i=0;i<rollingSteps;++i)labels.push_back(bj::value(q.labels[i]));bj::array trig;for(int x:triggers)trig.push_back(x);
     bj::object out;
     out["status"]="OK"; out["engine"]=ENGINE_VERSION;
-    out["architecture"]="historical data -> PyTorch LSTM next-day forecast -> NSGA-II 24x1h day-ahead plan -> measured-data residual update around LSTM baseline -> fixed 15min/2h MPC + compact NSGA-II -> realtime local response"; out["day_ahead_reused"]=true;
+    out["architecture"]=usePublishedForecast
+        ?"target-day forecast -> NSGA-II day-ahead plan -> scheduled quarter-hour forecast issues -> 15min MPC -> realtime local response"
+        :"target-day forecast -> NSGA-II day-ahead plan -> residual update -> 15min MPC -> realtime local response";
+    out["day_ahead_reused"]=true;
     out["forecast_history_source"]=forecastSource;
     out["actual_source"]=actualSource;
     out["rolling_steps"]=rollingSteps;
-    out["actual_semantics"]=externalActual?"external 15-minute actual series is consumed only up to the current rolling step; later values cannot enter the controller":"scenario target-day curves are treated as realised measurements for backtest/simulation and are not visible to the day-ahead optimizer";
+    if(usePublishedForecast){
+        out["intraday_forecast_issues"]=issueInput->value();
+        out["intraday_forecast_policy"]="16 quarter-hour forecasts issued every 2 h, with an 8-step MPC horizon";
+    }
+    out["actual_semantics"]=externalActual?"external 15-minute inputs are used through the current step. Missing channels use the available forecast boundary for replay and are excluded from residual updates":"scenario target-day curves are used as realised values for simulation and are not visible to the day-ahead optimizer";
     out["labels"]=labels;
     out["day_ahead_forecast"]=bj::object{{"wind_kw",to_json(dayWind)},{"pv_kw",to_json(dayPv)},{"load_kw",to_json(dayLoad)}};
     out["forecast"]=bj::object{{"wind_kw",to_json_prefix(windf,rollingSteps)},{"pv_kw",to_json_prefix(pvf,rollingSteps)},{"load_kw",to_json_prefix(loadf,rollingSteps)}};
@@ -921,9 +1170,11 @@ static bj::object multiscale_json(const bj::object&req){
             {"compressor_kw",hydrogenTrace([](const H2Step&h){return h.compressor;})}}}};
     int redispatchCalls=0;for(const auto&w:windows)if(str(w.as_object(),"execution_method")=="ACTUAL_INTERVAL_REDISPATCH")++redispatchCalls;
     out["execution"].as_object()["interval_redispatch_calls"]=redispatchCalls;
+    if(priorControls)out["execution"].as_object()["live_control_steps"]=std::move(liveControls);
     out["rolling_windows"]=windows;
     out["limits_respected"]=limitViolations.empty();out["limit_violations"]=limitViolations;
     out["schedules"]=bj::object{{"dayahead_alk_kw",to_json_prefix(basealk,rollingSteps)},{"dayahead_pem_kw",to_json_prefix(basepem,rollingSteps)},{"intraday_alk_kw",to_json_prefix(alk,rollingSteps)},{"intraday_pem_kw",to_json_prefix(pem,rollingSteps)},{"inventory_kg",to_json_prefix(inv,rollingSteps)},{"voltage_min_pu",to_json_prefix(vmin,rollingSteps)},{"voltage_max_pu",to_json_prefix(vmax,rollingSteps)},{"voltage_min_non_slack_pu",to_json_prefix(vminNonSlack,rollingSteps)},{"voltage_max_non_slack_pu",to_json_prefix(vmaxNonSlack,rollingSteps)},{"voltage_min_non_slack_bus",to_json_prefix(vminNonSlackBus,rollingSteps)},{"voltage_max_non_slack_bus",to_json_prefix(vmaxNonSlackBus,rollingSteps)},{"slack_voltage_pu",q.slack_v},{"realtime_requested_balance_kw",to_json_prefix(rtRequested,rollingSteps)},{"realtime_residual_kw",to_json_prefix(rtResidual,rollingSteps)}};
+    if(usePublishedForecast)out["day_ahead_reference"]=bj::object{{"alk_kw",to_json(basealk)},{"pem_kw",to_json(basepem)}};
     // Preserve the actual post-feedback actuator state for replay. Aggregated
     // ALK/PEM curves cannot be assigned to the first device of each technology.
     bj::object intradayById,dayaheadById;
@@ -934,7 +1185,8 @@ static bj::object multiscale_json(const bj::object&req){
     out["voltage_reference"]=bj::object{{"slack_bus",q.slack},{"slack_voltage_pu",q.slack_v},{"is_fixed_reference",true},{"voltage_min_pu_and_max_pu_include_slack",true},{"operational_envelope_fields","voltage_min_non_slack_pu / voltage_max_non_slack_pu"},{"event_trigger_voltage_scope","non-slack buses only"}};
     out["triggers"]=bj::object{{"indices",trig},{"events",events},{"threshold_pct",trigger*100}};
     double maxRtResidual=0.0;for(double x:rtResidual)maxRtResidual=std::max(maxRtResidual,std::abs(x));out["performance"]=bj::object{{"dayahead_ms",da.solve_ms},{"fixed_roll_calls",(int)mpc_ms.size()},{"fixed_roll_feasible",scheduled_ok},{"fallback_calls",fallbacks},{"event_trigger_count",(int)triggers.size()},{"mpc_average_ms",avgmpc},{"mpc_max_ms",maxmpc},{"mpc_optimizer","NSGA-II"},{"mpc_population_size",mpcPop},{"mpc_generations",mpcGen},{"realtime_average_us",rt_count?rt_us_total/rt_count:0},{"realtime_response_seconds",realtime_interval_seconds},{"realtime_max_residual_kw",maxRtResidual},{"end_to_end_ms",total_ms},{"dayahead_states",da.evaluated}};
-    out["stage_semantics"]=bj::object{{"forecast","a learned LSTM target-day wind/PV/load boundary is supplied by the forecast service; no future realised measurements are visible"},{"day_ahead","the 24 h / 1 h plan is supplied by the completed day-ahead optimization and reused unchanged as the MPC baseline"},{"intraday","every 15 min, only measurements observed before the current rolling instant update residual bias and a compact NSGA-II re-optimizes the moving MPC horizon; live calls may stop at rolling_steps and therefore cannot consume future measurements"},{"event_trigger","the previous measured forecast error or voltage deviation above the configured threshold widens the immediate MPC search"},{"realtime","after the current measurement arrives, PEM-priority local balancing obeys each configured ramp rate and stable power range; realised interval transitions are rechecked against inherited device state; any unabsorbed mismatch is returned explicitly"}};
+    out["performance"].as_object()["mpc_solves_this_request"]=newMpcSolves;
+    out["stage_semantics"]=bj::object{{"forecast","target-day wind, PV and load boundaries come from the forecast service; future realised values are unavailable"},{"day_ahead","the 24 h / 1 h plan is supplied by the completed day-ahead optimization and reused unchanged as the MPC baseline"},{"intraday",usePublishedForecast?"MPC uses only forecasts issued as of each 15 min step; gaps use the day-ahead numerical boundary":"at each 15 min step, only available prior observations update residual bias before the moving horizon is optimized"},{"event_trigger","the prior forecast error on available data or voltage deviation above the threshold widens the immediate MPC search"},{"realtime","PEM-priority local balancing uses available current data and obeys configured ramp rates and stable power ranges; any unabsorbed mismatch is returned explicitly"}};
     return out;
 }
 static bj::object fixed_evaluate_json(const bj::object&req){
@@ -1047,7 +1299,7 @@ static bj::object dispatch(const bj::object&req){
     std::string cmd=str(req,"command");
     if(cmd=="health")return bj::object{{"ok",true},{"engine",ENGINE_VERSION},{"language","C++20"},
         {"allocated_cpu_threads",allocated_cpu_threads()},{"default_compute_threads",std::min(8u,allocated_cpu_threads())},
-        {"features",bj::array{"external_pytorch_lstm_forecast","forecast_driven_day_ahead","confirmed_dayahead_plan_reuse","nsga2_pareto","nsga2_intraday_mpc","fixed_15min_mpc","external_15min_actual_series","partial_live_replay","event_trigger","realtime_response","state_inheritance","fixed_schedule_replay","battery_soc_dp_benchmark","equal_cost_renewable_benchmark","response_benchmark","ac_bfs","parallel_seed_search","parallel_population_evaluation","exact_period_network_cache","native_wall_time_limit"}}};
+        {"features",bj::array{"external_pytorch_lstm_forecast","forecast_driven_day_ahead","confirmed_dayahead_plan_reuse","nsga2_pareto","nsga2_intraday_mpc","rolling_observation_masks","intraday_forecast_issues","intraday_forecast_4h","fixed_15min_mpc","external_15min_actual_series","partial_live_replay","event_trigger","realtime_response","state_inheritance","fixed_schedule_replay","battery_soc_dp_benchmark","equal_cost_renewable_benchmark","response_benchmark","ac_bfs","parallel_seed_search","parallel_population_evaluation","exact_period_network_cache","native_wall_time_limit"}}};
     configure_compute(req);
     bj::object out;
     try{

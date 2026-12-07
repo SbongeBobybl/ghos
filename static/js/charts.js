@@ -440,7 +440,7 @@ export function drawLineChart(canvas, labels, rawDatasets, options = {}) {
     ctx.setLineDash([]);
     const showPoints = dataset.showPoints ?? options.showPoints ?? labels.length <= 36;
     if (showPoints) {
-      const step = Math.max(1, Math.ceil(labels.length / 36));
+      const step = dataset.pointStep ?? Math.max(1, Math.ceil(labels.length / 36));
       const shape = dataset.marker || ["circle", "square", "triangle", "diamond"][seriesIndex % 4];
       dataset.values.forEach((value, index) => {
         if (value === null || index % step !== 0) return;

@@ -196,5 +196,53 @@ class NativeInventoryBoundsTests(unittest.TestCase):
                     self.assertEqual(result["replay_constraints"]["first_invalid_period"], 0)
 
 
+    def test_rolling_residual_excludes_forecast_filled_intervals(self):
+        scenario = hourly_case()
+        scenario["hydrogen"]["hourly_loss_fraction"] = 0.0
+        scenario["buses"][0]["p_load_kw"] = 20.0
+        actual = {"wind_kw": [0.0] * 96, "pv_kw": [0.0] * 96, "load_kw": [25.0] + [20.0] * 95}
+        mask = {key: [False] * 96 for key in actual}
+        mask["load_kw"][0] = True
+        result = native_engine.multiscale(
+            scenario, options={"rolling_steps": 3},
+            forecast={"wind_kw": [0.0] * 24, "pv_kw": [0.0] * 24, "load_kw": [20.0] * 24},
+            day_ahead_schedule={"EL": [0.0] * 24},
+            actual=actual, actual_source={"mode": "device", "slot_observed": mask},
+        )
+        self.assertEqual(result["status"], "OK")
+        first, second, third = result["rolling_windows"]
+        self.assertEqual(first["load_actual_kw"][0], 25.0)
+        self.assertIsNone(first["wind_actual_kw"][0])
+        self.assertAlmostEqual(second["prior_forecast_error_pct"], 25.0)
+        self.assertIsNone(third["prior_forecast_error_pct"])
+        self.assertAlmostEqual(third["load_bias"], 0.25)
+        self.assertEqual(third["observed_through"], "00:00")
+
+    def test_native_mpc_uses_the_published_window_without_rewriting_past_slots(self):
+        scenario = hourly_case()
+        scenario["hydrogen"]["hourly_loss_fraction"] = 0.0
+        scenario["buses"][0]["p_load_kw"] = 20.0
+        zeros = [0.0] * 16
+        issue = {"start_index": 1, "wind_kw": zeros, "pv_kw": zeros,
+                 "load_kw": [20.0 + i for i in range(16)]}
+        result = native_engine.multiscale(
+            scenario, options={"rolling_steps": 3},
+            forecast={"wind_kw": [0.0] * 24, "pv_kw": [0.0] * 24, "load_kw": [20.0] * 24},
+            day_ahead_schedule={"EL": [0.0] * 24}, intraday_forecast_issues=[issue],
+            actual={key: [value] * 96 for key, value in [("wind_kw", 0.0), ("pv_kw", 0.0), ("load_kw", 20.0)]},
+            actual_source={"slot_observed": {key: [False] * 96 for key in ("wind_kw", "pv_kw", "load_kw")}},
+        )
+        self.assertEqual(result["status"], "OK")
+        self.assertEqual(result["intraday_forecast_issues"], [issue])
+        first, second, third = result["rolling_windows"]
+        self.assertIsNone(first["forecast_issue_start_index"])
+        self.assertEqual(first["load_forecast_kw"], [20.0] * 8)
+        self.assertEqual(second["load_forecast_kw"], issue["load_kw"][:8])
+        self.assertEqual(third["load_forecast_kw"], issue["load_kw"][1:9])
+        self.assertEqual(result["rolling_forecast"]["load_kw"], [20.0, 20.0, 21.0])
+        self.assertEqual(result["actual"]["load_kw"], [20.0, 20.0, 21.0])
+        self.assertIsNone(third["load_actual_kw"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

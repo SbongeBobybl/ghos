@@ -37,7 +37,7 @@ let forecastProgress = null;
 let multiscaleProgress = null;
 let forecastProgressTimer = null;
 let multiscaleProgressTimer = null;
-const rollingDraft = { trigger: 3, horizon: 2, threads: 0, open: false };
+const rollingDraft = { trigger: 3, threads: 0, open: false };
 // Keep the user's disclosure choice for this forecast, not for a newly generated forecast.
 const forecastDisclosureState = new WeakMap();
 
@@ -541,7 +541,8 @@ function scheduleNextLiveStep() {
   const next = new Date(now);
   next.setSeconds(2, 0);
   next.setMinutes(Math.floor(now.getMinutes() / 15) * 15 + 15);
-  const wait = Math.max(1000, next.getTime() - now.getTime());
+  const untilMpc = next.getTime() - now.getTime();
+  const wait = Math.max(1000, liveSource === "device" ? Math.min(untilMpc, 60_000) : untilMpc);
   liveAutoTimer = window.setTimeout(async () => {
     if (!String(window.location.hash || "").includes("multiscale")) { liveAutoEnabled = false; liveAutoTimer = null; return; }
     await runLiveStep();
@@ -552,7 +553,7 @@ function scheduleNextLiveStep() {
 function toggleAutoLive() {
   liveAutoEnabled = !liveAutoEnabled;
   if (liveAutoEnabled) {
-    toast("已启用 15 min 自动滚动；页面保持打开时生效", "success");
+    toast("已启用 15 min 自动 MPC，设备模式每分钟检查新读数", "success");
     runLiveStep().finally(scheduleNextLiveStep);
   } else {
     if (liveAutoTimer) window.clearTimeout(liveAutoTimer);
@@ -603,7 +604,10 @@ function forecastPanel(pack, state) {
     <article class="forecast-primary-panel ux25-forecast-main-panel">
       <div class="forecast-section-head"><div><small>02 / 日前预测</small><h3>未来 24 小时风光荷</h3></div><div class="forecast-section-actions"><button id="runForecast" class="button primary" type="button" ${runningForecast || runningMultiscale || !info.ready ? "disabled" : ""}>${runningForecast ? "预测计算中" : pack ? "重新预测" : "开始预测"}</button>${pack ? `<a class="button quiet" href="#/optimizer">${dayAhead.ready ? "查看日前计划" : "进入日前优化"} →</a>` : ""}</div></div>
       ${pack ? '<canvas id="mtsDayAheadForecast" class="mts-forecast-main" aria-label="未来24小时风电、光伏、负荷预测及回测残差经验区间"></canvas><div id="mtsDayAheadLegend"></div>' : `<div class="forecast-preparation" role="status"><span class="forecast-preparation-icon">${icon("forecast")}</span><div><h4>${info.ready ? "历史数据已准备，开始生成预测" : "先准备历史数据"}</h4><p>${info.ready ? "预测结果将显示风电、光伏、负荷曲线与回测残差经验区间。" : `使用上方在线获取或导入文件，至少需要 ${REQUIRED_HISTORY_DAYS} 个完整历史日。`}</p></div></div>`}
-      <div class="forecast-context-row"><span>训练数据 <b>${historyLine}</b></span>${pack ? '<span>阴影：回测残差经验区间</span>' : '<span>输出：风电 / 光伏 / 负荷</span>'}<details class="forecast-method-details"><summary>模型与误差</summary><div class="ux25-model-line"><strong>${modelLine}</strong></div>${pack ? `<div class="forecast-error-list ux25-mape">${[["wind","风电"],["pv","光伏"],["load","负荷"]].map(([channel,label])=>{const metrics=forecastMetricsFor(pack,channel);return `<div><span>${label} MAPE</span><strong>${formatNumber(metrics.mape_pct,2)}%</strong><small>非零样本 ${formatNumber(metrics.mape_nonzero_samples,0)} / ${formatNumber(metrics.n,0)}</small></div>`;}).join("")}</div>` : ""}${pack?.history_warning ? `<small class="forecast-provenance-note">${escapeHtml(pack.history_warning)}</small>` : ""}</details></div>
+      ${pack?.target_weather ? `<p class="forecast-provenance-note" role="status">${pack.target_weather.status === "ok"
+        ? `目标日 ${escapeHtml(pack.target_weather.target_date)} · 风光采用 Open-Meteo 模式预报换算值，负荷采用 LSTM。回测误差对应 LSTM。`
+        : `目标日气象预报未取得，当前风光负荷采用 LSTM。 ${escapeHtml(pack.target_weather.message || "")}`}</p>` : ""}
+      <div class="forecast-context-row"><span>训练数据 <b>${historyLine}</b></span>${pack ? '<span>阴影：LSTM 回测残差经验区间</span>' : '<span>输出：风电 / 光伏 / 负荷</span>'}<details class="forecast-method-details"><summary>模型与误差</summary><div class="ux25-model-line"><strong>${modelLine}</strong></div>${pack ? `<div class="forecast-error-list ux25-mape">${[["wind","风电"],["pv","光伏"],["load","负荷"]].map(([channel,label])=>{const metrics=forecastMetricsFor(pack,channel);return `<div><span>${label} MAPE</span><strong>${formatNumber(metrics.mape_pct,2)}%</strong><small>非零样本 ${formatNumber(metrics.mape_nonzero_samples,0)} / ${formatNumber(metrics.n,0)}</small></div>`;}).join("")}</div>` : ""}${pack?.history_warning ? `<small class="forecast-provenance-note">${escapeHtml(pack.history_warning)}</small>` : ""}</details></div>
       ${forecastQualityReview(pack)}
     </article>
   </section>
@@ -643,18 +647,26 @@ function currentWindowCard(result, index) {
   const w = result?.rolling_windows?.[index];
   const s = result?.schedules || {};
   if (!w) return "";
-  const action = w.feasible === false ? "日前计划回退" : w.event_trigger ? "事件增强 NSGA-II" : "NSGA-II MPC";
+  const issue = result.intraday_forecast_issues?.find((item) => item.start_index === w.forecast_issue_start_index);
+  const issueTime = issue?.issued_at?.slice(11, 16) || (issue && quarterLabel(issue.start_index));
+  const action = w.mpc_reused ? "沿用 MPC 计划" : w.feasible === false ? "日前计划回退" : w.event_trigger ? "事件增强 NSGA-II" : "NSGA-II MPC";
   return `<article class="studio-panel rolling-window-card"><div class="studio-panel-head"><div><span>WINDOW ${String(index+1).padStart(2,"0")} / 96</span><h3>${escapeHtml(result.labels?.[index] || "—")} 滚动窗口</h3></div><span class="event-mode ${w.event_trigger ? "alert" : ""}">${action}</span></div>
     <div class="rolling-window-kpis">
-      <div><span>最近预测误差</span><strong>${formatNumber(w.prior_forecast_error_pct,2)}%</strong></div>
+      <div><span>最近预测误差</span><strong>${percentLabel(w.prior_forecast_error_pct, 2)}</strong></div>
       <div><span>电压偏差</span><strong>${formatNumber(w.prior_voltage_deviation_pct,2)}%</strong></div>
-      <div><span>风电偏差修正</span><strong>${formatNumber((w.wind_bias || 0)*100,1)}%</strong></div>
-      <div><span>光伏偏差修正</span><strong>${formatNumber((w.pv_bias || 0)*100,1)}%</strong></div>
-      <div><span>负荷偏差修正</span><strong>${formatNumber((w.load_bias || 0)*100,1)}%</strong></div>
+      ${Array.isArray(result.intraday_forecast_issues) ? `
+      <div><span>日内预测发布时间</span><strong>${escapeHtml(issueTime || "尚未发布")}</strong></div>
+      <div><span>发布窗口</span><strong>${issue ? `${issue.wind_kw.length} × 15 min` : "日前边界补位"}</strong></div>
+      <div><span>本次 MPC 时域</span><strong>${w.labels.length * 15} min</strong></div>` : `
+      <div><span>风电偏差修正</span><strong>${percentLabel(w.wind_bias, 1, 100)}</strong></div>
+      <div><span>光伏偏差修正</span><strong>${percentLabel(w.pv_bias, 1, 100)}</strong></div>
+      <div><span>负荷偏差修正</span><strong>${percentLabel(w.load_bias, 1, 100)}</strong></div>`}
       <div><span>MPC 求解</span><strong>${formatNumber(w.solve_ms,1)} ms</strong></div>
       <div><span>ALK 执行</span><strong>${formatNumber(s.intraday_alk_kw?.[index],0)} kW</strong></div>
       <div><span>PEM 执行</span><strong>${formatNumber(s.intraday_pem_kw?.[index],0)} kW</strong></div>
-    </div><canvas id="mtsCurrentWindow" class="rolling-window-chart"></canvas></article>`;
+    </div>${issue?.weather?.status === "unavailable" ? `<p>${escapeHtml(issue.weather.message)}</p>` : ""}
+    ${issue ? '<div id="mtsWindowForecastLegend"></div>' : ""}
+    <canvas id="mtsCurrentWindow" class="rolling-window-chart"></canvas></article>`;
 }
 
 function rollingPanels(result) {
@@ -667,15 +679,17 @@ function rollingPanels(result) {
     ? "滚动电压为线性潮流近似计算值，非现场测量；Slack 为给定参考边界，日前 AC 校核另列"
     : "当前结果未单列非 Slack 上轨；滚动电压为线性潮流近似，参考节点的给定电压不是响应量";
   const liveBanner = live ? `<div class="live-run-banner"><span><i></i> LIVE</span><strong>${live.source === "device" ? "设备实测" : "在线气象"}</strong><em>${escapeHtml(result.labels?.[maxIndex] || "—")} · 已覆盖 ${formatNumber(live.measurement_slots,0)} 个测量时段</em></div>` : "";
-  return `${liveBanner}${limitViolationNotice(result)}${performancePanel(result)}
+  const missingCurrent = live?.current_observation_available === false
+    ? `<div class="notice warning">当前时段暂无观测，控制计算采用预测边界。${live.current_weather_error ? ` ${escapeHtml(live.current_weather_error)}` : ""}</div>` : "";
+  return `${liveBanner}${missingCurrent}${limitViolationNotice(result)}${performancePanel(result)}
     <section class="rolling-player">
       <div class="rolling-player-head"><div><span>ROLLING PLAYBACK</span><h2>预测—优化—修正动态回放</h2></div><div class="player-controls"><button id="mtsPrev" class="icon-button" type="button">←</button><button id="mtsPlay" class="button primary compact-button" type="button" data-playing="${playbackTimer ? "true" : "false"}">${playbackTimer ? "暂停" : "播放"}</button><button id="mtsNext" class="icon-button" type="button">→</button><select id="mtsSpeed" aria-label="回放速度"><option value="0.5" ${playbackSpeed===.5?"selected":""}>0.5×</option><option value="1" ${playbackSpeed===1?"selected":""}>1×</option><option value="2" ${playbackSpeed===2?"selected":""}>2×</option><option value="4" ${playbackSpeed===4?"selected":""}>4×</option></select></div></div>
       <input id="mtsTimeline" class="rolling-timeline" type="range" min="0" max="${maxIndex}" step="1" value="${playbackIndex}">
-      <div class="rolling-time-scale"><span>00:00</span><strong id="mtsCurrentTime">${escapeHtml(result.labels?.[playbackIndex] || "—")}</strong><span>23:45</span></div>
+      <div class="rolling-time-scale"><span>00:00</span><strong id="mtsCurrentTime">${escapeHtml(result.labels?.[playbackIndex] || "—")}</strong><span>${escapeHtml(result.labels?.[maxIndex] || "—")}</span></div>
     </section>
     ${currentWindowCard(result, playbackIndex)}
     <div class="mts-analysis-grid compact-grid">
-      <article class="chart-card span-2"><header><div><span>预测修正</span><h3>日前预测 / 日内修正 / 实测</h3></div><small>阴影为当前 2 h MPC 预测域</small></header><canvas id="mtsTracking"></canvas></article>
+      <article class="chart-card span-2"><header><div><span>预测更新</span><h3>日前预测 / 日内已发布预测 / ${live ? '可用观测' : '场景回放'}</h3></div><small>${live ? '日内预测每 2 h 发布 · 阴影为当前 MPC 预测域' : '阴影为当前 MPC 预测域'}</small></header><canvas id="mtsTracking"></canvas><div id="mtsTrackingLegend"></div></article>
       <article class="chart-card"><header><div><span>触发判据</span><h3>预测偏差与触发</h3></div><small>阈值 ${formatNumber(result.triggers?.threshold_pct, 1)}%</small></header><canvas id="mtsTriggers"></canvas></article>
       <article class="chart-card span-2"><header><div><span>设备调度</span><h3>ALK / PEM 日前计划与日内执行</h3></div><small>虚线日前 实线日内</small></header><canvas id="mtsSchedule"></canvas></article>
       <article class="chart-card"><header><div><span>储氢状态</span><h3>储氢库存</h3></div><small>状态逐窗口继承</small></header><canvas id="mtsInventory"></canvas></article>
@@ -721,13 +735,12 @@ async function runMultiscale() {
   const dayAhead = dayAheadInfo(state);
   if (!dayAhead.ready) { announceError("请先完成日前优化调度，再进入日内滚动"); window.location.hash = "#/optimizer"; return; }
   const trigger = finiteNumber(document.querySelector("#mtsTrigger")?.value) ?? 3;
-  const horizon = finiteNumber(document.querySelector("#mtsHorizon")?.value) ?? 2;
   const threads = finiteNumber(document.querySelector("#mtsThreads")?.value) ?? 0;
   runningMultiscale = true; stopPlayback(); playbackIndex = 0;
   beginMtsProgress("multiscale", "正在执行 96 个 15 min MPC 滚动窗口");
-  store.set({ runState: { status: "SOLVING", message: "正在沿用已确认的日前计划，按 15 min 更新测量与未来 2 h 预测并执行 MPC" } }, "mts-running");
+  store.set({ runState: { status: "SOLVING", message: "沿用已确认的日前计划，每 2 h 发布预测，每 15 min 执行 MPC" } }, "mts-running");
   try {
-    const result = await api.multiscale(state.scenario, { trigger_pct: trigger, horizon_hours: horizon, parallel_threads: threads }, state.forecastHistory || {}, state.forecastResult, dayAhead.runId, { onProgress: receiveRollingProgress });
+    const result = await api.multiscale(state.scenario, { trigger_pct: trigger, horizon_hours: 2, parallel_threads: threads }, state.forecastHistory || {}, state.forecastResult, dayAhead.runId, { onProgress: receiveRollingProgress });
     clearMtsProgress("multiscale");
     store.set({ multiscaleResult: result, realtimeResult: null, runState: { status: "DONE", message: "日前计划—日内滚动—实时修正闭环完成" } }, "mts-complete");
     toast(`96 次滚动完成 MPC平均 ${formatNumber(result.performance?.mpc_average_ms, 1)} ms`, "success");
@@ -742,7 +755,6 @@ async function runLiveStep() {
   const dayAhead = dayAheadInfo(state);
   if (!dayAhead.ready) { announceError("请先完成日前优化调度"); return; }
   const trigger = finiteNumber(document.querySelector("#mtsTrigger")?.value) ?? 3;
-  const horizon = finiteNumber(document.querySelector("#mtsHorizon")?.value) ?? 2;
   const threads = finiteNumber(document.querySelector("#mtsThreads")?.value) ?? 0;
   const source = document.querySelector("#liveDataSource")?.value || liveSource;
   liveSource = source;
@@ -758,7 +770,7 @@ async function runLiveStep() {
   try {
     const result = await api.multiscaleLiveStep(
       state.scenario,
-      { trigger_pct: trigger, horizon_hours: horizon, parallel_threads: threads },
+      { trigger_pct: trigger, horizon_hours: 2, parallel_threads: threads },
       state.forecastHistory || {}, state.forecastResult, dayAhead.runId,
       source, lat, lon, { onProgress: receiveRollingProgress },
     );
@@ -766,7 +778,9 @@ async function runLiveStep() {
     clearMtsProgress("multiscale");
     store.set({ multiscaleResult: result, realtimeResult: null, runState: { status: "DONE", message: `当前 15 min 滚动完成 · ${source === "device" ? "设备实测" : "在线气象"}` } }, "live-step-complete");
     refreshDataHub();
-    toast(`滚动到 ${result.labels?.at?.(-1) || "当前时段"} · 已使用 ${result.live?.measurement_slots ?? 0} 个测量时段`, "success");
+    if (!result.live?.update_kind || result.live.update_kind === "mpc") {
+      toast(`滚动到 ${result.labels?.at?.(-1) || "当前时段"} · 已使用 ${result.live?.measurement_slots ?? 0} 个测量时段`, "success");
+    }
   } catch (error) {
     failMtsProgress("multiscale", error.message);
     store.set({ runState: { status: "ERROR", message: error.message } }, "live-step-error");
@@ -836,37 +850,109 @@ function drawForecast(pack) {
   const bl = document.querySelector("#mtsBacktestLegend"); if (bl) bl.innerHTML = legendHtml(backSets);
 }
 
-function netSeries(w, p, l) { return (l || []).map((v,i)=>{ const wn=finiteNumber(w?.[i]), pn=finiteNumber(p?.[i]), ln=finiteNumber(v); if (wn===null && pn===null && ln===null) return null; return (wn||0)+(pn||0)-(ln||0); }); }
+function percentLabel(value, digits, scale = 1) {
+  const number = finiteNumber(value);
+  return number === null ? "—" : `${formatNumber(number * scale, digits)}%`;
+}
+
+function netSeries(wind, pv, load) {
+  return (load || []).map((value, index) => {
+    const w = finiteNumber(wind?.[index]);
+    const p = finiteNumber(pv?.[index]);
+    const l = finiteNumber(value);
+    return w === null || p === null || l === null ? null : w + p - l;
+  });
+}
+
+export function rollingObservedNet(result) {
+  const actual = result.actual || {};
+  const values = netSeries(actual.wind_kw, actual.pv_kw, actual.load_kw);
+  if (!result.live && !result.actual_source?.mode) return { full: values, partial: [] };
+  const observed = result.live?.provenance?.slot_observed || result.actual_source?.slot_observed;
+  const full = [], partial = [];
+  for (let i = 0; i < (result.labels || []).length; i++) {
+    const renewablesAvailable = observed?.wind_kw?.[i] === true && observed?.pv_kw?.[i] === true;
+    const loadAvailable = observed?.load_kw?.[i] === true;
+    full.push(renewablesAvailable && loadAvailable ? values[i] ?? null : null);
+    partial.push(renewablesAvailable && !loadAvailable ? values[i] ?? null : null);
+  }
+  return { full, partial };
+}
+
+function quarterLabel(index) {
+  const hours = Math.floor(index / 4);
+  return `${hours >= 24 ? "次日 " : ""}${String(hours % 24).padStart(2, "0")}:${String(index % 4 * 15).padStart(2, "0")}`;
+}
+
+export function publishedRollingNet(result, cursor) {
+  const issues = result.intraday_forecast_issues;
+  const dayAhead = result.day_ahead_forecast || {};
+  if (!Array.isArray(issues)) {
+    const { wind_kw, pv_kw, load_kw } = result.rolling_forecast || {};
+    const legacy = result.live ? [] : netSeries(wind_kw, pv_kw, load_kw);
+    return { labels: result.labels || [], issued: legacy, forecast: result.forecast || {} };
+  }
+  const available = issues.filter((issue) => issue.start_index <= cursor);
+  const end = Math.max(96, cursor + 8, ...available.map((issue) => issue.start_index + issue.wind_kw.length));
+  const labels = Array.from({ length: end }, (_, i) => result.labels?.[i] || quarterLabel(i));
+  const forecast = Object.fromEntries(["wind_kw", "pv_kw", "load_kw"].map((channel) => [
+    channel, labels.map((_, i) => i < 96 ? dayAhead[channel]?.[Math.floor(i / 4)] ?? result.forecast?.[channel]?.[i] ?? null : null),
+  ]));
+  const issued = Array(end).fill(null);
+  for (const issue of available) {
+    const allFallback = Object.values(issue.channel_sources || {}).every((source) => source === "day_ahead_fallback");
+    const values = netSeries(issue.wind_kw, issue.pv_kw, issue.load_kw);
+    values.forEach((value, i) => { issued[issue.start_index + i] = allFallback ? null : value; });
+  }
+  return { labels, issued, forecast };
+}
 
 function drawRolling(result, index = playbackIndex) {
   if (!result) return;
-  const p = chartPalette(), labels = result.labels || [], f = result.forecast || {}, rf = result.rolling_forecast || {}, a = result.actual || {}, s = result.schedules || {};
+  const p = chartPalette(), labels = result.labels || [], s = result.schedules || {};
   const cursor = Math.max(0, Math.min(index, labels.length - 1));
-  const region = { start: cursor, end: Math.min(labels.length - 1, cursor + 7), color: "rgba(33,131,148,.09)" };
-  const tracking = [
-    { label: "日前净功率预测", values: netSeries(f.wind_kw,f.pv_kw,f.load_kw), color: p.blue, dash: [6,4], unit: "kW" },
-    { label: "日内修正净功率", values: netSeries(rf.wind_kw,rf.pv_kw,rf.load_kw), color: p.cyan, width: 2.4, unit: "kW" },
-    { label: "实际净功率", values: netSeries(a.wind_kw,a.pv_kw,a.load_kw), color: p.green, width: 2.6, unit: "kW" },
+  const outlook = publishedRollingNet(result, cursor);
+  const windowSize = result.rolling_windows?.[cursor]?.labels?.length || 8;
+  const region = { start: cursor, end: Math.min(outlook.labels.length - 1, cursor + windowSize - 1), color: "rgba(33,131,148,.09)" };
+  const played = (values) => values?.slice(0, cursor + 1);
+  const observed = rollingObservedNet(result);
+  const isLive = Boolean(result.live || result.actual_source?.mode);
+  const observationLabel = isLive ? (result.live?.source === "online" || result.actual_source?.mode === "online"
+    ? "在线气象换算风光 + 负荷观测" : "设备观测净功率") : "场景仿真净功率";
+  const observationSets = [
+    { label: observationLabel, values: observed.full.slice(0, cursor + 1), color: p.green, width: 2.6, unit: "kW", showPoints: isLive, pointStep: 1 },
+    { label: "可用风光 + 负荷预测", values: observed.partial.slice(0, cursor + 1), color: p.amber, dash: [3, 4], unit: "kW", showPoints: true, pointStep: 1 },
   ];
-  drawLineChart(document.querySelector("#mtsTracking"), labels, tracking, { includeZero: true, axisDigits: 0, xRegions: [region], cursorIndex: cursor });
+  const tracking = [
+    { label: "日前净功率预测", values: netSeries(outlook.forecast.wind_kw,outlook.forecast.pv_kw,outlook.forecast.load_kw), color: p.blue, dash: [6,4], unit: "kW" },
+    ...(outlook.issued.some((value) => value !== null) ? [{
+      label: Array.isArray(result.intraday_forecast_issues) ? "已发布的日内净功率预测" : "旧回放 · 日前偏差修正",
+      values: outlook.issued, color: p.cyan, width: 2.4, unit: "kW", showPoints: true, pointStep: 1,
+    }] : []),
+    ...observationSets.filter((dataset) => dataset.values.some((value) => value !== null)),
+  ];
+  const trackingLegend = document.querySelector("#mtsTrackingLegend");
+  if (trackingLegend) trackingLegend.innerHTML = legendHtml(tracking);
+  drawLineChart(document.querySelector("#mtsTracking"), outlook.labels, tracking, { includeZero: true, axisDigits: 0, xRegions: [region], cursorIndex: cursor });
   const events = result.triggers?.events || [];
-  drawScatterChart(document.querySelector("#mtsTriggers"), events.map((e) => ({ x: e.index, y: e.forecast_error_pct, z: e.solve_ms, label: e.label, selected: e.index === cursor || String(e.action).startsWith("EVENT") })), { xLabel: "15 min 时段", yLabel: "上一时段实测偏差", yUnit: "%", zLabel: "求解时间", zUnit: " ms", xDigits: 0, yDigits: 1 });
-  drawLineChart(document.querySelector("#mtsSchedule"), labels, [
-    { label: "ALK 日前", values: s.dayahead_alk_kw, color: p.green, dash: [6,4], unit: "kW" },
-    { label: "ALK 日内", values: s.intraday_alk_kw, color: p.green, width: 2.8, unit: "kW" },
-    { label: "PEM 日前", values: s.dayahead_pem_kw, color: p.cyan, dash: [6,4], unit: "kW" },
-    { label: "PEM 日内", values: s.intraday_pem_kw, color: p.cyan, width: 2.8, unit: "kW" },
+  const auditableEvents = !isLive || result.actual_source?.slot_observed || result.live?.provenance?.slot_observed ? events : [];
+  drawScatterChart(document.querySelector("#mtsTriggers"), auditableEvents.map((e) => ({ x: e.index, y: e.forecast_error_pct, z: e.solve_ms, label: e.label, selected: e.index === cursor || String(e.action).startsWith("EVENT") })), { xLabel: "15 min 时段", yLabel: "上一时段可用数据偏差", yUnit: "%", zLabel: "求解时间", zUnit: " ms", xDigits: 0, yDigits: 1 });
+  drawLineChart(document.querySelector("#mtsSchedule"), outlook.labels, [
+    { label: "ALK 日前", values: result.day_ahead_reference?.alk_kw || s.dayahead_alk_kw, color: p.green, dash: [6,4], unit: "kW" },
+    { label: "ALK 已执行", values: played(s.intraday_alk_kw), color: p.green, width: 2.8, unit: "kW" },
+    { label: "PEM 日前", values: result.day_ahead_reference?.pem_kw || s.dayahead_pem_kw, color: p.cyan, dash: [6,4], unit: "kW" },
+    { label: "PEM 已执行", values: played(s.intraday_pem_kw), color: p.cyan, width: 2.8, unit: "kW" },
   ], { includeZero: true, xRegions: [region], cursorIndex: cursor });
-  drawLineChart(document.querySelector("#mtsInventory"), labels, [{ label: "储氢库存", values: s.inventory_kg, color: p.violet, width: 2.7, unit: "kg" }], { includeZero: false, xRegions: [region], cursorIndex: cursor });
+  drawLineChart(document.querySelector("#mtsInventory"), outlook.labels, [{ label: "储氢库存", values: played(s.inventory_kg), color: p.violet, width: 2.7, unit: "kg" }], { includeZero: false, xRegions: [region], cursorIndex: cursor });
   const hasNonSlackVoltage = Array.isArray(s.voltage_max_non_slack_pu) && s.voltage_max_non_slack_pu.length > 0;
   const voltageSets = [
-    { label: "最低电压", values: s.voltage_min_pu, color: p.red, unit: "p.u." },
-    { label: hasNonSlackVoltage ? "最高非 Slack 电压" : "全网最高（含固定 Slack）", values: hasNonSlackVoltage ? s.voltage_max_non_slack_pu : s.voltage_max_pu, color: p.blue, unit: "p.u." },
+    { label: "最低电压", values: played(s.voltage_min_pu), color: p.red, unit: "p.u." },
+    { label: hasNonSlackVoltage ? "最高非 Slack 电压" : "全网最高（含固定 Slack）", values: played(hasNonSlackVoltage ? s.voltage_max_non_slack_pu : s.voltage_max_pu), color: p.blue, unit: "p.u." },
   ];
   const slackValue = finiteNumber(s.slack_voltage_pu);
-  const slackSeries = Array.isArray(s.slack_voltage_pu) ? s.slack_voltage_pu : slackValue === null ? null : labels.map(() => slackValue);
+  const slackSeries = Array.isArray(s.slack_voltage_pu) ? played(s.slack_voltage_pu) : slackValue === null ? null : outlook.labels.map(() => slackValue);
   if (slackSeries?.length) voltageSets.push({ label: "上级电网参考（Slack）", values: slackSeries, color: p.black, dash: [4, 4], width: 1.4, unit: "p.u." });
-  drawLineChart(document.querySelector("#mtsVoltage"), labels, voltageSets, { min: 0.93, max: 1.07, axisDigits: 3, bands: [{ min: .95, max: 1.05 }], xRegions: [region], cursorIndex: cursor });
+  drawLineChart(document.querySelector("#mtsVoltage"), outlook.labels, voltageSets, { min: 0.93, max: 1.07, axisDigits: 3, bands: [{ min: .95, max: 1.05 }], xRegions: [region], cursorIndex: cursor });
   const perf = result.performance || {};
   drawRadarChart(document.querySelector("#mtsPerformanceRadar"), ["日前速度", "MPC速度", "实时响应", "滚动成功", "稳定执行"], [{ label: "当前", values: [
     Math.max(0, 1 - (perf.dayahead_ms || 0) / 30000), Math.max(0, 1 - (perf.mpc_max_ms || 0) / 30000), Math.max(0, 1 - (perf.realtime_average_us || 0) / 50000), (perf.fixed_roll_feasible || 0) / Math.max(1, perf.fixed_roll_calls || 1), 1 - (perf.fallback_calls || 0) / Math.max(1, perf.fixed_roll_calls || 1),
@@ -874,20 +960,42 @@ function drawRolling(result, index = playbackIndex) {
 
   const w = result.rolling_windows?.[cursor];
   if (w) {
+    const issue = result.intraday_forecast_issues?.find((item) => item.start_index === w.forecast_issue_start_index);
+    if (issue) {
+      const sourceLabel = {
+        weather: "气象预报换算",
+        weather_bias_corrected: "气象预报＋前序数据校正",
+        observation_nowcast: "前序数据短临预测",
+        day_ahead_fallback: "日前补位",
+      };
+      const points = issue.wind_kw.map((_, i) => quarterLabel(issue.start_index + i));
+      const offset = cursor - issue.start_index;
+      const sets = [["风电", "wind_kw", p.blue], ["光伏", "pv_kw", p.amber], ["负荷", "load_kw", p.green]].map(
+        ([name, key, color]) => ({
+          label: `${name} · ${sourceLabel[issue.channel_sources?.[key]] || "预测"}`, values: issue[key], color, unit: "kW",
+        }),
+      );
+      if (w.planned_electrolyzer_kw?.length) sets.push({
+        label: "MPC 计划电解总功率", values: points.map((_, i) => w.planned_electrolyzer_kw[i - offset] ?? null),
+        color: p.cyan, dash: [5, 4], unit: "kW",
+      });
+      const detailLegend = document.querySelector("#mtsWindowForecastLegend");
+      if (detailLegend) detailLegend.innerHTML = legendHtml(sets);
+      drawLineChart(document.querySelector("#mtsCurrentWindow"), points, sets, { includeZero: true, axisDigits: 0, cursorIndex: offset });
+      return;
+    }
     const wl = Array.isArray(w.labels) ? w.labels : labels.slice(cursor, Math.min(labels.length,cursor+8));
     const wf = w.wind_forecast_kw || w.wind_kw || [];
     const pf = w.pv_forecast_kw || w.pv_kw || [];
     const lf = w.load_forecast_kw || w.load_kw || [];
-    const wa = w.wind_actual_kw || [];
-    const pa = w.pv_actual_kw || [];
-    const la = w.load_actual_kw || [];
     const intradayNet = netSeries(wf,pf,lf);
-    const actualNet = netSeries(wa,pa,la);
+    const f = outlook.forecast;
     const dayNet = netSeries(f.wind_kw?.slice(cursor,cursor+wl.length), f.pv_kw?.slice(cursor,cursor+wl.length), f.load_kw?.slice(cursor,cursor+wl.length));
     drawLineChart(document.querySelector("#mtsCurrentWindow"), wl, [
       {label:"日前净功率",values:dayNet,color:p.blue,dash:[5,4],unit:"kW"},
-      {label:"2h 修正预测",values:intradayNet,color:p.cyan,width:2.5,unit:"kW"},
-      {label:"已到达实测",values:actualNet,color:p.green,width:2.5,unit:"kW"},
+      ...(!Array.isArray(result.intraday_forecast_issues) && !isLive ? [{label:"旧回放修正预测",values:intradayNet,color:p.cyan,width:2.5,unit:"kW"}] : []),
+      ...observationSets.filter((dataset) => finiteNumber(dataset.values[cursor]) !== null)
+        .map((dataset) => ({ ...dataset, showPoints: true, values: wl.map((_, i) => i === 0 ? dataset.values[cursor] : null) })),
     ], {includeZero:true,axisDigits:0,cursorIndex:0});
   }
 }
@@ -922,7 +1030,7 @@ function drawRealtime(rt) {
 }
 
 function bind(root, state) {
-  for (const [id, key] of [["mtsTrigger","trigger"],["mtsHorizon","horizon"],["mtsThreads","threads"]]) {
+  for (const [id, key] of [["mtsTrigger","trigger"],["mtsThreads","threads"]]) {
     const field = root.querySelector(`#${id}`);
     if (!field) continue;
     field.value = String(rollingDraft[key]);
@@ -1000,7 +1108,7 @@ export function renderMultiscale(root, state) {
     ? `<section class="mts-gate-band ux25-gate"><span class="gate-icon">${icon("forecast")}</span><div><h3>先完成日前预测</h3></div></section>`
     : !dayAhead.ready
       ? `<section class="mts-gate-band active ux25-gate"><span class="gate-icon">${icon("dayahead")}</span><div><h3>预测完成，进入日前调度</h3></div><a class="button primary" href="#/optimizer">日前调度 →</a></section>`
-      : `<section class="mts-launch-band ux25-launch-band mts-launch-compact rolling-control-bar"><div class="launch-copy"><span class="launch-icon">${icon("intraday")}</span><div><h3>日内滚动</h3><p>按 15 min 执行当前控制量</p></div></div><div class="mts-live-primary"><label><span>实时数据源</span><select id="liveDataSource"><option value="online" ${liveSource==="online"?"selected":""}>在线气象</option><option value="device" ${liveSource==="device"?"selected":""}>设备实测</option></select></label><button id="runLiveStep" class="button primary" type="button" ${liveStepRunning || runningMultiscale || runningForecast ? "disabled" : ""}>${liveStepRunning ? "滚动中" : "执行当前 15 min"}</button></div><details class="rolling-options"><summary><span>滚动参数与回放</span></summary><div class="rolling-options-grid"><label><span>偏差触发</span><div class="rolling-number"><input id="mtsTrigger" type="number" min="0.1" max="30" step="0.5" value="3"><b>%</b></div></label><label><span>MPC 预测域</span><select id="mtsHorizon"><option value="2" selected>2 h</option><option value="3">3 h</option><option value="4">4 h</option></select></label><label><span>计算线程</span><select id="mtsThreads"><option value="0" selected>自动分配</option><option value="1">1 线程</option><option value="4">4 线程</option><option value="8">8 线程</option><option value="16">16 线程</option></select></label><div class="rolling-actions"><button id="toggleAutoLive" class="button ${liveAutoEnabled ? "secondary" : "quiet"}" type="button">${liveAutoEnabled ? "停止自动" : "自动 15 min"}</button><button id="runMultiscale" class="text-button replay-button" type="button" ${runningMultiscale || runningForecast ? "disabled" : ""}>${runningMultiscale ? "回放中" : "整日回放验证"}</button></div></div></details></section>`;
+      : `<section class="mts-launch-band ux25-launch-band mts-launch-compact rolling-control-bar"><div class="launch-copy"><span class="launch-icon">${icon("intraday")}</span><div><h3>日内滚动</h3><p>每 2 h 发布预测，每 15 min 执行控制</p></div></div><div class="mts-live-primary"><label><span>实时数据源</span><select id="liveDataSource"><option value="online" ${liveSource==="online"?"selected":""}>在线气象</option><option value="device" ${liveSource==="device"?"selected":""}>设备实测</option></select></label><button id="runLiveStep" class="button primary" type="button" ${liveStepRunning || runningMultiscale || runningForecast ? "disabled" : ""}>${liveStepRunning ? "滚动中" : "执行当前 15 min"}</button></div><details class="rolling-options"><summary><span>滚动参数与回放</span></summary><div class="rolling-options-grid"><label><span>偏差触发</span><div class="rolling-number"><input id="mtsTrigger" type="number" min="0.1" max="30" step="0.5" value="3"><b>%</b></div></label><label><span>日内预测窗口</span><input value="4 h / 16 点" aria-label="每 2 h 发布十六个预测点" readonly></label><label><span>计算线程</span><select id="mtsThreads"><option value="0" selected>自动分配</option><option value="1">1 线程</option><option value="4">4 线程</option><option value="8">8 线程</option><option value="16">16 线程</option></select></label><div class="rolling-actions"><button id="toggleAutoLive" class="button ${liveAutoEnabled ? "secondary" : "quiet"}" type="button">${liveAutoEnabled ? "停止自动" : "自动 15 min"}</button><button id="runMultiscale" class="text-button replay-button" type="button" ${runningMultiscale || runningForecast ? "disabled" : ""}>${runningMultiscale ? "回放中" : "整日回放验证"}</button></div></div></details></section>`;
   root.innerHTML = `<div class="page-stack mts-page ux25-mts-page">
     <section class="mts-titlebar ux25-mts-title"><div><h2>预测与滚动调度</h2></div></section>
     ${workflowStrip(state)}

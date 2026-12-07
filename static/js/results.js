@@ -4,10 +4,11 @@ import { voltageObjectiveSpec, voltageObjectiveValue } from "./objective-semanti
 
 import { api } from "./api.js";
 import { drawBarChart, drawDonutChart, drawHeatmap, drawLineChart, drawScatterChart, legendHtml, chartPalette } from "./charts.js";
+import { dispatchDiagnostic, networkBaselineIssues, slackVoltageStudy } from "./dispatch-diagnostics.js";
 import {
   announceError, booleanLabel, countRampEvents, downloadBlob, escapeHtml, finiteNumber, formatNumber,
   hasDispatchSeries, isExecutableResult, maxAbsoluteRamp, mean, scenarioLabels, scientific, standardDeviation,
-  stepHours, sum,
+  stepHours, store, sum, toast,
 } from "./state.js";
 
 let activeTab = "summary";
@@ -317,12 +318,15 @@ function certificatePanel(result) {
   const solver=result.solver||{}, model=solver.model_size||{}, ac=result.ac_validation||{}, loss=result.loss_closure||{}, residual=result.residuals||{}, special=result.special_residuals||{}, audit=result.computation_audit||{};
   const maxLoading=finiteNumber(ac.max_line_loading_ratio);
   const native = audit.backend_language === "C++20" || solver.engine === "native_cpp" || String(result.engine || result.model_version || "").includes("cpp-native");
+  const dispatch = hasDispatchSeries(result);
+  const identity = `<article class="card wide"><div class="card-head"><div><p class="eyebrow">RUN IDENTITY</p><h2>运行信息</h2></div><span class="badge ${isExecutableResult(result)?"success":"danger"}">${escapeHtml(result.status)}</span></div><div class="card-body"><div class="certificate-grid">
+    ${certificateItem("运行 ID",result.run_id||"—")}${certificateItem("计算版本",result.model_version||result.engine||"—")}${certificateItem("结果契约",result.result_data_contract_version||(dispatch?"旧版兼容":"未生成逐时调度"))}${certificateItem("场景 SHA-256",result.case_sha256||"—")}${certificateItem("哈希算法",result.case_hash_algorithm||"—")}${certificateItem("在线后端",native?"C++20 原生运营引擎":"Pyomo + HiGHS")}
+  </div></div></article>`;
+  if (!dispatch) return `<div class="analysis-grid">${identity}</div>`;
   const solverCard = native
     ? `<article class="card"><div class="card-head"><div><p class="eyebrow">NATIVE C++ EVIDENCE</p><h2>在线计算凭证</h2></div></div><div class="card-body"><div class="table-wrap"><table><tbody><tr><th>计算引擎</th><td>${escapeHtml(solver.name||result.engine||"Native C++")}</td></tr><tr><th>终止状态</th><td>${escapeHtml(solver.termination_condition||"native feasible search")}</td></tr><tr><th>状态评估数</th><td>${formatNumber(model.states_evaluated??audit.states_evaluated,0)}</td></tr><tr><th>总计算时间</th><td>${formatNumber(solver.total_seconds??audit.solve_ms/1000,3)} s</td></tr><tr><th>数学最优性证书</th><td>未申请</td></tr><tr><th>精确复核入口</th><td>日前调度 → 离线 MILP 精确复核</td></tr></tbody></table></div></div></article>`
     : `<article class="card"><div class="card-head"><div><p class="eyebrow">MILP CERTIFICATE</p><h2>求解器证书</h2></div></div><div class="card-body"><div class="table-wrap"><table><tbody><tr><th>求解器</th><td>${escapeHtml(solver.name||"—")} ${escapeHtml(solver.version||"")}</td></tr><tr><th>终止条件</th><td>${escapeHtml(solver.termination_condition||"—")}</td></tr><tr><th>Incumbent</th><td>${formatNumber(solver.incumbent_objective,6)}</td></tr><tr><th>Best bound</th><td>${formatNumber(solver.best_bound,6)}</td></tr><tr><th>MIP gap</th><td>${scientific(solver.mip_gap,3)}</td></tr><tr><th>模型规模</th><td>${formatNumber(model.variables,0)} vars / ${formatNumber(model.constraints,0)} cons</td></tr><tr><th>总计算时间</th><td>${formatNumber(solver.total_seconds??solver.solve_seconds,3)} s</td></tr></tbody></table></div></div></article>`;
-  return `<div class="analysis-grid"><article class="card wide"><div class="card-head"><div><p class="eyebrow">RUN IDENTITY</p><h2>运行信息</h2></div><span class="badge ${isExecutableResult(result)?"success":"danger"}">${escapeHtml(result.status)}</span></div><div class="card-body"><div class="certificate-grid">
-    ${certificateItem("运行 ID",result.run_id||"—")}${certificateItem("模型版本",result.model_version||"—")}${certificateItem("结果契约",result.result_data_contract_version||"旧版兼容")}${certificateItem("场景 SHA-256",result.case_sha256||"—")}${certificateItem("哈希算法",result.case_hash_algorithm||"—")}${certificateItem("在线后端",native?"C++20 原生运营引擎":"Pyomo + HiGHS")}
-  </div></div></article>
+  return `<div class="analysis-grid">${identity}
   ${solverCard}
   <article class="card"><div class="card-head"><div><p class="eyebrow">PHYSICAL VALIDATION</p><h2>AC 物理校核</h2></div></div><div class="card-body"><div class="table-wrap"><table><tbody><tr><th>AC 状态</th><td>${booleanLabel(ac.passed)}</td></tr><tr><th>电压范围</th><td>${formatNumber(ac.min_voltage_pu,4)}–${formatNumber(ac.max_voltage_pu,4)} p.u.</td></tr><tr><th>最大负载率</th><td>${maxLoading === null ? "N/A" : `${formatNumber(maxLoading*100,2)}%`}</td></tr><tr><th>AC 固定点残差</th><td>${scientific(ac.max_fixed_point_residual,4)}</td></tr><tr><th>网损</th><td>${formatNumber(result.metrics?.ac_total_loss_kwh,2)} kWh</td></tr></tbody></table></div></div></article>
   <article class="card wide"><div class="card-head"><div><p class="eyebrow">NUMERICAL RESIDUALS</p><h2>数值残差</h2></div></div><div class="card-body"><div class="certificate-grid">${certificateItem("约束残差",scientific(residual.max_constraint_violation,4))}${certificateItem("变量界残差",scientific(residual.max_variable_bound_violation,4))}${certificateItem("整数残差",scientific(residual.max_integrality_violation,4))}${certificateItem("氢库存平衡",`${scientific(special.hydrogen_inventory_balance_kg,4)} kg`)}${certificateItem("PWL 非邻接权重",scientific(special.pwl_nonadjacent_lambda_weight,4))}${certificateItem("证书类型",native?"运营可行性 + AC":"MILP + AC")}</div></div></article></div>`;
@@ -566,6 +570,88 @@ async function downloadResult(result, format) {
   catch(error){ announceError(`下载失败：${error.message}`); }
 }
 
+function infeasiblePanel(result, study) {
+  const issues = networkBaselineIssues(result);
+  const rows = issues.map((row) => `<tr><th scope="row">${escapeHtml(row.label ?? "—")}</th>
+    <td>${escapeHtml(row.ac_min_voltage_bus ?? "—")}</td><td>${formatNumber(row.ac_min_voltage_pu, 4)}</td><td>${formatNumber(row.validation_v_min_pu, 4)}</td>
+    <td>${escapeHtml(row.linear_min_voltage_bus ?? "—")}</td><td>${formatNumber(row.linear_min_voltage_pu, 4)}</td><td>${formatNumber(row.planning_v_min_pu, 4)}</td></tr>`).join("");
+  return `<article class="card" style="margin-bottom:14px"><div class="card-head"><h2>未生成可行调度</h2></div><div class="card-body">
+    <p>${escapeHtml(dispatchDiagnostic(result))}</p>
+    ${rows ? `<div class="table-wrap"><table aria-label="停机参考潮流"><caption>电解槽与压缩机停机时的潮流校核</caption>
+      <thead><tr><th scope="col">时段</th><th scope="col">AC 最低点</th><th scope="col">AC 最低电压 (p.u.)</th><th scope="col">AC 下限 (p.u.)</th>
+      <th scope="col">规划最低点</th><th scope="col">规划最低电压 (p.u.)</th><th scope="col">规划下限 (p.u.)</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
+    ${study ? `<form id="slackVoltageStudy">
+      <div class="form-grid"><label>仿真参考电压 (p.u.) <input name="voltage" type="number" inputmode="decimal" min="${study.current}" max="${study.upper}" step="any" value="${study.initial}" required aria-describedby="slackVoltageStudyHelp"></label></div>
+      <p id="slackVoltageStudyHelp">参考节点 ${escapeHtml(study.bus)} 当前设定 ${formatNumber(study.current, 3)} p.u.。试算沿用原风光、负荷和各项限值，通过 AC 校核后载入试算场景。</p>
+      <div class="form-footer"><button class="button primary" type="submit">沿用原预测试算</button></div>
+      <p id="slackVoltageStudyStatus" role="status"></p>
+    </form>` : ""}
+  </div></article>`;
+}
+
+async function runSlackVoltageStudy(event, result, study) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector("button");
+  const status = form.querySelector("[role=status]");
+  const reference = form.elements.voltage.valueAsNumber;
+  if (button.disabled) return;
+  if (!Number.isFinite(reference) || reference <= study.current || reference > study.upper) {
+    status.textContent = `试算值应大于 ${study.current} 且不超过 ${study.upper} p.u.。`;
+    return;
+  }
+  button.disabled = true;
+  status.textContent = "正在读取原运行的场景与预测…";
+  try {
+    const { request } = await api.getRun(result.run_id);
+    if (!request?.scenario?.model || !request.forecast || !request.options) {
+      throw new Error("原运行缺少完整场景、预测或求解参数。");
+    }
+    const scenario = {
+      ...request.scenario,
+      model: { ...request.scenario.model, slack_voltage_pu: reference },
+    };
+    const validation = await api.validateScenario(scenario);
+    if (validation.valid === false || validation.errors?.length) {
+      throw new Error(validation.errors?.[0]?.message || "试算场景校验未通过。");
+    }
+    status.textContent = "正在求解并进行 AC 潮流校核…";
+    const trial = await api.optimize(scenario, request.options, request.forecast, {
+      onProgress: (progress) => {
+        if (progress?.stage_label) status.textContent = progress.stage_label;
+      },
+    });
+    const passed = trial.ac_validation?.passed === true
+      && (isExecutableResult(trial) || trial.status === "PRELIMINARY_AC_FEASIBLE");
+    if (!passed) {
+      status.textContent = `${dispatchDiagnostic(trial)}${trial.run_id ? ` 试算运行 ID ${trial.run_id}` : ""}`;
+      return;
+    }
+    const current = store.get();
+    if (current.result !== result || !form.isConnected) return;
+    store.set({
+      scenario,
+      scenarioMeta: { id: null, name: `参考电压 ${formatNumber(reference, 3)} p.u. · 仿真试算`, is_builtin: false },
+      validation,
+      forecastHistory: current.resultOrigin === "history" ? null : current.forecastHistory,
+      forecastResult: request.forecast,
+      dayAheadPlan: trial,
+      result: trial,
+      resultScenario: scenario,
+      resultOrigin: "new",
+      runArchiveMeta: null,
+      multiscaleResult: null,
+      realtimeResult: null,
+      runState: { status: "DONE", message: "参考电压试算通过 AC 校核" },
+    }, "reference-voltage-study");
+    toast("参考电压试算通过 AC 校核，已载入试算场景。", "success");
+  } catch (error) {
+    status.textContent = `试算失败。${error.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
 export function renderResults(root, state) {
   if (!["summary", "renewables", "electrolyzers", "hydrogen", "grid"].includes(activeTab)) activeTab = "summary";
   const result=state.result;
@@ -574,11 +660,11 @@ export function renderResults(root, state) {
   if(!scenario){root.innerHTML=`<header class="page-header"><div class="page-header-copy"><p class="eyebrow">RESULT ANALYSIS</p><h2>结果分析不可用</h2><p>档案缺少与本次结果绑定的场景快照</p></div></header><article class="card"><div class="notice danger">为避免将历史结果错误映射到当前拓扑，节点、支路和时序图已禁用。仍可回到运行档案下载原始 JSON 复现包。</div><div class="form-footer"><a class="button primary" href="#/history">返回运行档案</a></div></article>`;return;}
   const executable=isExecutableResult(result),m=result.metrics||{};
   if(!hasDispatchSeries(result)){
-    const diagnostic = typeof result.error === "string" ? result.error : result.error ? JSON.stringify(result.error, null, 2) : "当前运行没有逐时调度序列。";
+    const study = slackVoltageStudy(result, scenario);
     root.innerHTML=`<header class="page-header"><div class="page-header-copy"><p class="eyebrow">RESULT DIAGNOSTIC</p><h2>运行诊断</h2><p>运行 ${escapeHtml(result.run_id||"未入库")} 没有可分析的逐时调度解。</p></div><div class="page-actions"><button id="printResult" class="button" type="button">打印诊断</button><button id="downloadResultJson" class="button" type="button" ${result.run_id?"":"disabled"}>JSON 复现包</button></div></header>
-      <div class="notice danger" style="margin-bottom:14px"><strong>${escapeHtml(result.status||"UNKNOWN")}</strong> · AC ${booleanLabel(result.ac_validation?.passed)} · 逐时调度 N/A</div>
-      <article class="card" style="margin-bottom:14px"><div class="card-head"><div><p class="eyebrow">NO DISPATCH SERIES</p><h2>未生成可分析方案</h2></div></div><div class="card-body"><pre class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere">${escapeHtml(diagnostic)}</pre></div></article>
+      ${infeasiblePanel(result, study)}
       ${certificatePanel(result)}`;
+    root.querySelector("#slackVoltageStudy")?.addEventListener("submit", (event) => runSlackVoltageStudy(event, result, study));
     root.querySelector("#printResult")?.addEventListener("click",()=>window.print());
     root.querySelector("#downloadResultJson")?.addEventListener("click",()=>downloadResult(result,"json"));
     return;

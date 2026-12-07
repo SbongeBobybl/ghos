@@ -291,6 +291,8 @@ class NativeEngine:
         *,
         actual: dict[str, list[float]] | None = None,
         actual_source: dict[str, Any] | str | None = None,
+        intraday_forecast_issues: list[dict[str, Any]] | None = None,
+        prior_live_controls: list[dict[str, Any]] | None = None,
         progress_id: str | None = None,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
@@ -302,9 +304,15 @@ class NativeEngine:
             payload["actual"] = actual
         if actual_source is not None:
             payload["actual_source"] = actual_source
+        if intraday_forecast_issues is not None:
+            payload["intraday_forecast_issues"] = intraday_forecast_issues
+        if prior_live_controls is not None:
+            payload["prior_live_controls"] = prior_live_controls
         result = self.call("multiscale", scenario=scenario, progress_id=progress_id,
                            progress_callback=progress_callback, **payload)
         if result.get("status") == "OK":
+            if intraday_forecast_issues is not None and "intraday_forecast_issues" not in result:
+                raise NativeEngineError("原生引擎不支持当前日内预测协议，请重新构建并重启平台。")
             try:
                 validate_multiscale_actuator_trace(result, scenario)
             except ValueError as exc:

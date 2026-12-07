@@ -14,7 +14,7 @@ function Test-Engine([string]$path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $false }
     try {
         $output = & $path --self-test 2>&1 | Out-String
-        return ($LASTEXITCODE -eq 0 -and $output.Contains($expected))
+        return ($LASTEXITCODE -eq 0 -and $output.Contains($expected) -and $output.Contains('intraday_forecast_4h'))
     } catch { return $false }
 }
 

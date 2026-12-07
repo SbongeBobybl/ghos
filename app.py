@@ -17,7 +17,7 @@ import time
 import threading
 import uuid
 import weakref
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 from flask import Flask, Response, g, jsonify, request, send_from_directory
@@ -36,6 +36,7 @@ from backend.progress import (
     validate_progress_id,
 )
 from backend.data_hub import (
+    CONVERSION_FIELDS,
     DEFAULT_DB as DEFAULT_DATA_DATABASE,
     DataHubError,
     MEASUREMENT_FIELDS,
@@ -43,18 +44,24 @@ from backend.data_hub import (
     build_online_history,
     data_status,
     fetch_online_current,
+    fetch_online_day_ahead_weather,
+    fetch_online_intraday_weather,
     get_config as get_data_config,
     ingest_gateway_measurement,
     ingest_http_measurement,
     ingest_measurement,
     init_data_hub,
+    intraday_forecast_issues,
     latest_device_measurement,
     latest_measurement,
+    live_dispatch_snapshot,
+    quarter_hour_baseline,
+    save_intraday_forecast_issue,
+    save_live_dispatch_snapshot,
     update_config as update_data_config,
-    wind_power_from_speed,
-    pv_power_from_weather,
     resolve_timezone,
 )
+from backend.intraday_forecast import FORECAST_STEPS, ISSUE_STEPS, MPC_STEPS, build_intraday_issue, replay_intraday_issues
 from backend.device_io import (
     DEFAULT_CONFIG_PATH as DEFAULT_DEVICE_CONFIG,
     DeviceIOError,
@@ -593,6 +600,8 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     init_database(app.config["DATABASE"])
     init_data_hub(app.config["DATA_DATABASE"])
     experiment_cache_locks_guard = threading.Lock()
+    live_dispatch_locks_guard = threading.Lock()
+    live_dispatch_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
     experiment_cache_locks: weakref.WeakValueDictionary[str, threading.Lock] = (
         weakref.WeakValueDictionary()
     )
@@ -2195,87 +2204,56 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         progress_id, progress_failure = begin_progress(payload, "multiscale_live", total_units=1)
         if progress_failure is not None:
             return progress_failure
+
+        def reject_live(code: str, message: str, status: int, details=None):
+            fail_progress(progress_id, {"code": code, "message": message}, stage="failed")
+            return _error(code, message, status, details=details)
+
         update_progress(progress_id, percent=1.0, stage="collecting_actual", stage_label="读取当前数据并构建滚动边界")
+        current_weather_error = None
         try:
+            tz = resolve_timezone(cfg["timezone"])
+            target = forecast.get("target_weather") or {}
+            if not isinstance(target, dict):
+                return reject_live("E_FORECAST_DATE", "日前气象来源无效，请重新生成日前计划。", 422)
+            if target.get("target_date") and (target.get("timezone") != cfg["timezone"]
+                                              or target["target_date"] != datetime.now(tz).date().isoformat()):
+                return reject_live("E_FORECAST_DATE", "当前日前计划的日期或时区与实时数据不一致，请同步历史并刷新日前计划。", 422)
             if source == "online":
-                lat = float(payload.get("latitude", cfg.get("latitude")))
-                lon = float(payload.get("longitude", cfg.get("longitude")))
+                lat = _finite_option(payload.get("latitude", cfg.get("latitude")), "latitude")
+                lon = _finite_option(payload.get("longitude", cfg.get("longitude")), "longitude")
+                if target.get("status") == "ok" and (lat != target.get("latitude") or lon != target.get("longitude")):
+                    return reject_live("E_FORECAST_SITE", "气象位置与日前预测不同，请按当前位置重新生成日前计划。", 422)
                 cfg = update_data_config({"latitude": lat, "longitude": lon}, app.config["DATA_DATABASE"])
-                online = fetch_online_current(scenario, latitude=lat, longitude=lon, cfg=cfg, path=app.config["DATA_DATABASE"])
-                # Load is not observable from a weather API. If a recent device
-                # load measurement exists, store a fused row; otherwise the live
-                # controller leaves load on the day-ahead baseline for this slot.
-                device = latest_device_measurement(app.config["DATA_DATABASE"])
-                device_recent = bool(device and device.get("freshness", {}).get("status") == "fresh")
-                if device_recent and device.get("load_kw") is not None:
-                    ingest_measurement({
-                        "timestamp": online["timestamp"],
-                        "wind_kw": online.get("wind_kw"), "pv_kw": online.get("pv_kw"),
-                        "load_kw": device.get("load_kw"),
-                        "wind_speed_ms": online.get("wind_speed_ms"), "irradiance_wm2": online.get("irradiance_wm2"),
-                        "temperature_c": online.get("temperature_c"),
-                        "source": "live_fused_online_device", "quality": "mixed_weather_derived_and_measured",
-                        "meta": {"load_source": device.get("source"), "online_source": "Open-Meteo"},
-                    }, app.config["DATA_DATABASE"])
+                try:
+                    fetch_online_current(scenario, latitude=lat, longitude=lon, cfg=cfg, path=app.config["DATA_DATABASE"])
+                except DataHubError as exc:
+                    current_weather_error = str(exc)
             elif source == "device":
                 device = latest_device_measurement(app.config["DATA_DATABASE"])
-                if device and device.get("freshness", {}).get("status") != "fresh":
-                    return _error(
-                        "E_DEVICE_STALE",
-                        "latest device measurement is stale; wait for a fresh sample",
-                        422,
-                        details={"freshness": device.get("freshness"), "source": device.get("source")},
-                    )
                 if not device:
-                    return _error("E_DEVICE_DATA", "尚未收到设备实测数据，请先向 /api/data/ingest 上报数据", 422)
-                try:
-                    device_age = datetime.now(timezone.utc) - datetime.fromisoformat(str(device.get("timestamp")).replace("Z", "+00:00")).astimezone(timezone.utc)
-                except Exception:
-                    return _error("E_DEVICE_DATA", "设备数据时间戳无效", 422)
-                if device_age > timedelta(minutes=30) and device.get("freshness", {}).get("status") != "fresh":
-                    return _error("E_DEVICE_STALE", "设备实测数据已超过 30 分钟，请等待新数据", 422)
-                # Environmental sensors may report wind speed / irradiance rather
-                # than electrical power. Convert those measurements using the
-                # current scenario capacities while preserving their provenance.
-                wind_cap = sum(float(x.get("rated_kw") or 0.0) for x in scenario.get("renewables", []) if str(x.get("kind") or "").lower() == "wind")
-                pv_cap = sum(float(x.get("rated_kw") or 0.0) for x in scenario.get("renewables", []) if str(x.get("kind") or "").lower() == "pv")
-                derived_wind = device.get("wind_kw")
-                derived_pv = device.get("pv_kw")
-                if derived_wind is None and device.get("wind_speed_ms") is not None:
-                    derived_wind = wind_power_from_speed(device.get("wind_speed_ms"), wind_cap, cfg)
-                if derived_pv is None and device.get("irradiance_wm2") is not None:
-                    derived_pv = pv_power_from_weather(device.get("irradiance_wm2"), device.get("temperature_c"), pv_cap, cfg)
-                if derived_wind is not None or derived_pv is not None:
-                    device_is_simulated = "simulat" in str(device.get("source") or "").lower() or "simulat" in str(device.get("quality") or "").lower()
-                    ingest_measurement({
-                        "timestamp": device["timestamp"], "wind_kw": derived_wind, "pv_kw": derived_pv,
-                        "load_kw": device.get("load_kw"), "wind_speed_ms": device.get("wind_speed_ms"),
-                        "irradiance_wm2": device.get("irradiance_wm2"), "temperature_c": device.get("temperature_c"),
-                        "battery_soc": device.get("battery_soc"), "electrolyzer_power_kw": device.get("electrolyzer_power_kw"),
-                        "hydrogen_storage_kg": device.get("hydrogen_storage_kg"),
-                        "source": "live_fused_device_simulator" if device_is_simulated else "live_fused_device",
-                        "quality": "simulated_for_io_test_derived_power" if device_is_simulated else ("measured_environment_with_derived_power" if (device.get("wind_kw") is None or device.get("pv_kw") is None) else "measured"),
-                        "meta": {
-                            "original_source": device.get("source"),
-                            "original_meta": device.get("meta"),
-                            "not_measured": device_is_simulated,
-                            "power_semantics": "wind/PV power may be model-derived from measured environment; environmental measurements remain sensor data",
-                        },
-                    }, app.config["DATA_DATABASE"])
+                    return reject_live("E_DEVICE_DATA", "尚未收到设备数据，请先向 /api/data/ingest 上报数据。", 422)
+                if device.get("freshness", {}).get("status") != "fresh":
+                    return reject_live("E_DEVICE_STALE", "设备数据已过期，请等待新样本。", 422, device.get("freshness"))
             else:
-                return _error("E_LIVE_SOURCE", "source must be online or device", 422)
-        except (DataHubError, TypeError, ValueError) as exc:
-            return _error("E_LIVE_DATA", str(exc), 502)
+                return reject_live("E_LIVE_SOURCE", "请选择在线气象或设备实测作为滚动数据源。", 422)
 
-        try:
-            tz = resolve_timezone(cfg.get("timezone") or "Asia/Shanghai")
+            now_local = datetime.now(tz)
+            quarter_index = now_local.hour * 4 + now_local.minute // 15
+            actual, provenance = actual_series_for_day(
+                forecast, local_day=now_local.date(), scenario=scenario,
+                cfg=cfg, path=app.config["DATA_DATABASE"], source_mode=source, latest_slot=quarter_index,
+            )
         except DataHubError as exc:
-            return _error("E_LIVE_DATA", str(exc), 502, details=exc.api_details())
-        now_local = datetime.now(tz)
-        quarter_index = max(0, min(95, now_local.hour * 4 + now_local.minute // 15))
-        actual, provenance = actual_series_for_day(
-            forecast, local_day=now_local.date(), scenario=scenario, cfg=cfg, path=app.config["DATA_DATABASE"]
-        )
+            return reject_live("E_LIVE_DATA", str(exc), 502, exc.api_details())
+        except (TypeError, ValueError) as exc:
+            return reject_live("E_LOCATION", str(exc), 422)
+
+        observed = provenance.get("slot_observed")
+        if source == "device" and observed is not None and not any(
+            any(mask[max(0, quarter_index - ISSUE_STEPS):quarter_index + 1]) for mask in observed.values()
+        ):
+            return reject_live("E_LIVE_SLOT_MISSING", "近期没有可用于风光荷调度的设备测量。", 422)
 
         day_ahead_schedule = {}
         electrolyzer_results = day_ahead_result.get("electrolyzers") if isinstance(day_ahead_result.get("electrolyzers"), dict) else {}
@@ -2283,18 +2261,18 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             electrolyzer_results, scenario, nested_records=True
         )
         if schedule_error:
-            return _error("E_DAY_AHEAD_SCHEDULE", schedule_error, 422)
+            return reject_live("E_DAY_AHEAD_SCHEDULE", schedule_error, 422)
         for asset in scenario.get("electrolyzers", []):
             asset_id = str(asset.get("id"))
             record = electrolyzer_results.get(asset_id) if isinstance(electrolyzer_results.get(asset_id), dict) else {}
             values = record.get("power_kw")
             if not isinstance(values, list) or len(values) != periods:
-                return _error("E_DAY_AHEAD_SCHEDULE", f"日前计划缺少 {asset_id} 的完整功率序列", 422)
+                return reject_live("E_DAY_AHEAD_SCHEDULE", f"日前计划缺少 {asset_id} 的完整功率序列", 422)
             day_ahead_schedule[asset_id] = values
 
         options = payload.get("options") or {}
         if not isinstance(options, dict):
-            return _error("E_OPTIONS_TYPE", "options must be a JSON object", 422)
+            return reject_live("E_OPTIONS_TYPE", "options must be a JSON object", 422)
         try:
             trigger_pct = _finite_option(options.get("trigger_pct", 3.0), "trigger_pct")
             horizon_hours = _finite_option(options.get("horizon_hours", 2.0), "horizon_hours")
@@ -2321,10 +2299,10 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             if day_ahead_seconds < 0.0:
                 raise ValueError("day-ahead solver total_seconds must be nonnegative")
         except ValueError as exc:
-            return _error("E_MPC_OPTION", str(exc), 422)
+            return reject_live("E_MPC_OPTION", str(exc), 422)
         native_options = {
             "trigger_pct": trigger_pct,
-            "mpc_horizon_steps": int(round(horizon_hours * 4)),
+            "mpc_horizon_steps": MPC_STEPS,
             "rolling_steps": quarter_index + 1,
             "parallel_threads": parallel_threads,
             "mpc_population_size": mpc_population_size,
@@ -2332,13 +2310,95 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             "realtime_response_seconds": realtime_response_seconds,
             "dayahead_ms": day_ahead_seconds * 1000.0,
         }
+        cycle_lock = None
         try:
+            data_database = app.config["DATA_DATABASE"]
+            scope = canonical_sha256({
+                "forecast_steps": FORECAST_STEPS,
+                "date": now_local.date().isoformat(),
+                "run": day_ahead_run_id.strip(), "source": source, "forecast": forecast_hash,
+                "timezone": cfg["timezone"], "latitude": cfg.get("latitude"), "longitude": cfg.get("longitude"),
+                "conversion": {key: cfg[key] for key in CONVERSION_FIELDS},
+            })
+            with live_dispatch_locks_guard:
+                candidate_lock = live_dispatch_locks.get(scope)
+                if candidate_lock is None:
+                    candidate_lock = threading.Lock()
+                    live_dispatch_locks[scope] = candidate_lock
+            if not candidate_lock.acquire(blocking=False):
+                return reject_live("E_LIVE_BUSY", "本场景正在执行滚动计算。", 409)
+            cycle_lock = candidate_lock
+            previous = live_dispatch_snapshot(data_database, scope)
+            sample_times = provenance.get("last_sample_at")
+            sample_key = [
+                sample_times[quarter_index] if sample_times else None,
+                {key: actual[key][quarter_index] for key, mask in (observed or {}).items() if mask[quarter_index]},
+            ]
+            cached_controls = []
+            if previous:
+                last_index = previous["quarter_index"]
+                if last_index > quarter_index:
+                    return reject_live("E_LIVE_ORDER", "当前时钟早于最近已执行的时段。", 409)
+                stored_result = previous["result"]
+                if last_index == quarter_index and previous["sample_key"] == sample_key:
+                    stored_result["live"]["update_kind"] = "unchanged"
+                    stored_result["performance"]["mpc_solves_this_request"] = 0
+                    complete_progress(progress_id, stage="completed", stage_label="沿用本时段已计算的控制量",
+                                      completed_units=quarter_index + 1, total_units=quarter_index + 1)
+                    return jsonify(stored_result)
+                cached_controls = stored_result["execution"]["live_control_steps"]
+                committed = min(quarter_index, last_index + 1)
+                old_source = stored_result["live"]["provenance"]
+                for key, values in actual.items():
+                    values[:committed] = stored_result["actual"][key][:committed]
+                    if observed is not None:
+                        observed[key][:committed] = old_source["slot_observed"][key][:committed]
+                if observed is not None:
+                    provenance["measurement_slots"] = sum(any(values) for values in zip(*observed.values()))
+                for field in ("samples_per_slot", "slot_quality", "slot_source", "last_sample_at"):
+                    if field in provenance and field in old_source:
+                        provenance[field][:committed] = old_source[field][:committed]
+                if last_index == quarter_index:
+                    elapsed = (now_local - datetime.fromisoformat(previous["updated_at"])).total_seconds()
+                    if elapsed <= 0:
+                        stored_result["live"]["update_kind"] = "unchanged"
+                        stored_result["performance"]["mpc_solves_this_request"] = 0
+                        complete_progress(progress_id, stage="completed", stage_label="沿用本时段已计算的控制量",
+                                          completed_units=quarter_index + 1, total_units=quarter_index + 1)
+                        return jsonify(stored_result)
+                    native_options["realtime_response_seconds"] = min(realtime_response_seconds, elapsed)
+            block = quarter_index // ISSUE_STEPS
+            issues = intraday_forecast_issues(data_database, scope, block)
+            if not issues or issues[-1]["block_index"] != block:
+                update_progress(progress_id, percent=2.0, stage="intraday_forecast",
+                                stage_label="发布未来 4 h 的日内风光荷预测")
+                weather = weather_metadata = None
+                if cfg.get("latitude") is not None and cfg.get("longitude") is not None:
+                    start = now_local.replace(minute=now_local.minute // 15 * 15, second=0, microsecond=0)
+                    try:
+                        weather, weather_metadata = fetch_online_intraday_weather(
+                            scenario, cfg=cfg, start=start, count=FORECAST_STEPS,
+                        )
+                    except DataHubError as exc:
+                        weather_metadata = {"status": "unavailable", "message": str(exc)}
+                issue = build_intraday_issue(
+                    scenario, quarter_hour_baseline(forecast), actual, observed or {}, quarter_index,
+                    weather=weather, weather_metadata=weather_metadata, issued_at=datetime.now(tz),
+                )
+                if source == "online" and weather_metadata and weather_metadata.get("status") == "unavailable" and all(
+                    value == "day_ahead_fallback" for value in issue["channel_sources"].values()
+                ):
+                    return reject_live("E_INTRADAY_FORECAST", "暂无可用于日内重预测的数据。 " + weather_metadata["message"], 502)
+                save_intraday_forecast_issue(data_database, scope, block, issue)
+                issues = intraday_forecast_issues(data_database, scope, block)
             update_progress(progress_id, total_units=quarter_index + 1, percent=3.0,
                             stage="queued_native_engine", stage_label="实测边界已准备 等待原生计算线程")
             result = native_engine.multiscale(
                 scenario, native_options, payload.get("history") or {}, forecast,
                 day_ahead_schedule, actual=actual,
                 actual_source={"mode": source, **provenance},
+                intraday_forecast_issues=issues,
+                prior_live_controls=cached_controls,
                 progress_id=progress_id, progress_callback=rolling_progress_callback(progress_id),
             )
             if result.get("status") != "OK":
@@ -2347,18 +2407,31 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 return _error("E_INTRADAY_INFEASIBLE", intraday_failure_message(result), 422, details=result)
             result["live"] = {
                 "source": source,
+                "update_kind": "feedback" if len(cached_controls) > quarter_index else "mpc",
                 "local_time": now_local.isoformat(),
                 "quarter_index": quarter_index,
                 "measurement_slots": provenance.get("measurement_slots", 0),
+                "current_observation_available": any(mask[quarter_index] for mask in observed.values()) if observed else None,
+                "current_weather_error": current_weather_error,
                 "next_roll_at": ((now_local.replace(second=0, microsecond=0) + timedelta(minutes=(15 - now_local.minute % 15) % 15 or 15))).isoformat(),
+                "next_forecast_at": (now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+                                     + timedelta(minutes=15 * (block + 1) * ISSUE_STEPS)).isoformat(),
                 "provenance": provenance,
             }
+            if result.get("execution", {}).get("live_control_steps"):
+                save_live_dispatch_snapshot(data_database, scope, {
+                    "quarter_index": quarter_index, "sample_key": sample_key,
+                    "updated_at": now_local.isoformat(), "result": result,
+                })
             complete_progress(progress_id, stage="completed", stage_label="当前滚动窗口计算和校验完成",
                               completed_units=quarter_index + 1, total_units=quarter_index + 1)
             return jsonify(result)
         except NativeEngineError as exc:
             fail_progress(progress_id, {"code": "E_NATIVE_CPP", "message": str(exc)}, stage="failed")
             return _error("E_NATIVE_CPP", str(exc), 503)
+        finally:
+            if cycle_lock is not None:
+                cycle_lock.release()
 
     @app.post("/api/forecast/run")
     def run_forecast():
@@ -2384,7 +2457,38 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             return _error("E_HISTORY_REQUIRED", f"LSTM 日前预测至少需要 {min_history_days} 个完整历史日的风电 光伏和负荷数据", 422, details={"missing_or_short": bad, "minimum_history_days": min_history_days})
         try:
             from backend.lstm_forecast import ForecastDataError, ForecastEnvironmentMissing
-            return jsonify(_run_lstm_forecast(scenario, history))
+            forecast = _run_lstm_forecast(scenario, history)
+            meta = history.get("_meta") if isinstance(history.get("_meta"), dict) else {}
+            if str(forecast.get("history_source", "")).startswith("open_meteo_"):
+                target_day = None
+                try:
+                    target_day = date.fromisoformat(str(meta.get("end_date", ""))) + timedelta(days=1)
+                    cfg = {**get_data_config(app.config["DATA_DATABASE"]), **(meta.get("power_conversion") or {}),
+                           "timezone": meta.get("timezone")}
+                    if not cfg["timezone"]:
+                        raise ValueError("missing history timezone")
+                    latitude = _finite_option(meta.get("latitude"), "latitude")
+                    longitude = _finite_option(meta.get("longitude"), "longitude")
+                    if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+                        raise ValueError("invalid history coordinates")
+                    power, provenance = fetch_online_day_ahead_weather(
+                        scenario, latitude=latitude, longitude=longitude, day=target_day, cfg=cfg,
+                    )
+                except (DataHubError, TypeError, ValueError) as exc:
+                    forecast["target_weather"] = {
+                        "status": "unavailable", "target_date": target_day.isoformat() if target_day else None,
+                        "timezone": meta.get("timezone"), "message": str(exc),
+                    }
+                else:
+                    for channel, values in power.items():
+                        channel_forecast = forecast[channel]
+                        channel_forecast["forecast"] = values
+                        for interval_field in ("lower95", "upper95", "interval"):
+                            channel_forecast.pop(interval_field, None)
+                    forecast["target_weather"] = provenance
+                    forecast["method_short"] = "Open-Meteo 风光 / LSTM 负荷"
+                    forecast["target_semantics"] = "target-day Open-Meteo model wind/PV power and LSTM load forecast"
+            return jsonify(forecast)
         except ForecastEnvironmentMissing as exc:
             return _error("E_LSTM_ENV", str(exc), 503, details={"installer": "tools/setup/install_forecast.bat"})
         except ForecastDataError as exc:
@@ -2499,7 +2603,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         day_ahead_ms = day_ahead_seconds * 1000.0
         native_options = {
             "trigger_pct": trigger_pct,
-            "mpc_horizon_steps": int(round(horizon_hours * 4)),
+            "mpc_horizon_steps": MPC_STEPS,
             "mpc_population_size": mpc_population_size,
             "mpc_generations": mpc_generations,
             "realtime_response_seconds": realtime_response_seconds,
@@ -2515,6 +2619,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         try:
             _record_started(app.config["DATABASE"], run_id, stored_request)
             result = native_engine.multiscale(scenario, native_options, history, forecast, day_ahead_schedule,
+                intraday_forecast_issues=replay_intraday_issues(scenario, forecast),
                 progress_id=progress_id, progress_callback=rolling_progress_callback(progress_id))
             result["day_ahead_run_id"] = day_ahead_run_id
             result["day_ahead_reused"] = True
@@ -3023,6 +3128,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                         cache_lock.release()
                     g.day_ahead_cache_lock = None
                 result["cache"] = cache_metadata
+                if result.get("status") in {"INFEASIBLE", "VALIDATION_FAILED"}:
+                    fail_progress(progress_id, {
+                        "code": result["status"],
+                        "message": "本次搜索未找到可行调度" if result["status"] == "INFEASIBLE" else "候选调度未通过 AC 校核",
+                    }, stage="failed")
+                    return jsonify(result)
                 complete_progress(
                     progress_id,
                     stage="completed",

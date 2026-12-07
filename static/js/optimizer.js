@@ -6,6 +6,7 @@ import { voltageObjectiveSpec, voltageObjectiveValue } from "./objective-semanti
 
 import { assetSvg } from "./asset-visuals.js";
 import { electrolyzerDispatch } from "./dispatch-visuals.js";
+import { dispatchDiagnostic } from "./dispatch-diagnostics.js";
 
 import { api } from "./api.js";
 import { drawBarChart, drawDonutChart, drawLineChart, drawScatterChart, legendHtml } from "./charts.js";
@@ -296,9 +297,12 @@ async function solve(options) {
     const result = await api.optimize(scenarioSnapshot, options, state.forecastResult, { onProgress: updateOptimizerProgress });
     pendingParetoId = result?.pareto?.selected?.id || null;
     const executable = isExecutableResult(result);
-    store.set({ result, dayAheadPlan: result, resultScenario: scenarioSnapshot, resultOrigin: "new", runArchiveMeta: null, runState: { status: executable || result.status === "PRELIMINARY_AC_FEASIBLE" ? "DONE" : "DIAGNOSTIC", message: executable ? "C++ NSGA-II 多目标调度与物理校核完成" : result.status === "PRELIMINARY_AC_FEASIBLE" ? "快速调度完成" : `计算完成 需要诊断 ${result.status || "UNKNOWN"}` } }, "solve-complete");
+    const preliminary = result.status === "PRELIMINARY_AC_FEASIBLE";
+    const message = executable ? "C++ NSGA-II 多目标调度与物理校核完成"
+      : preliminary ? "快速调度完成" : dispatchDiagnostic(result);
+    store.set({ result, dayAheadPlan: result, resultScenario: scenarioSnapshot, resultOrigin: "new", runArchiveMeta: null, runState: { status: executable || preliminary ? "DONE" : "DIAGNOSTIC", message } }, "solve-complete");
     retireOptimizerProgress();
-    toast(executable ? "C++ NSGA-II 多目标调度完成" : result.status === "PRELIMINARY_AC_FEASIBLE" ? "快速调度完成" : "计算完成 请查看诊断", executable ? "success" : "warning");
+    toast(message, executable ? "success" : "warning");
   } catch (error) {
     failOptimizerProgress(error.message);
     store.set({ runState: { status: "ERROR", message: error.message } }, "run-error");
@@ -490,7 +494,7 @@ export function renderOptimizer(root, state) {
     </main>
 
     ${!renderResult || running || optimizerProgress ? `<section class="v249-progress-card" data-motion-card>
-      <div class="v249-progress-copy"><small>COMPUTATION STATUS</small><h3>${running ? "计算进行中" : planReady ? "日前计划已生成" : "等待启动"}</h3><p role="status">${runMessage}</p></div>
+      <div class="v249-progress-copy"><small>COMPUTATION STATUS</small><h3>${running ? "计算进行中" : planReady ? "日前计划已生成" : state.runState?.status === "DIAGNOSTIC" ? "日前求解需要诊断" : "等待启动"}</h3><p role="status">${runMessage}</p></div>
       ${optimizerProgress
         ? operationProgressMarkup(optimizerProgress, { id: "optimizer-calculation", title: selectedMode === "complete" ? "日前多目标优化" : "日前快速优化", unitLabel: selectedMode === "complete" ? "计算单元" : "阶段" })
         : processSteps(state.runState, selectedMode)}
